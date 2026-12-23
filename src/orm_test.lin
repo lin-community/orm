@@ -1,0 +1,738 @@
+//! Four-layer test suite for `lin-community/orm`: concurrency (`--race`), correctness, adversarial security, and stress.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import std.strings
+import std.gen
+import db
+import sql_builder
+
+// Smoke-check that custom attributes declared in `src/attrs.lin` apply cleanly in Lin 0.20.2.
+@Table("sys_user")
+struct SampleUserEntity {
+	@Id
+	id: I64
+	@Column("user_name")
+	userName: String
+	@SoftDelete("del_flag")
+	delFlag: I64
+	@Version("version")
+	version: I64
+}
+
+fun MakeAttr(name: String, args: List[gen.AttrArgInfo], line: I64) -> gen.AttrInfo {
+	gen.AttrInfo{
+		name: name
+		modAlias: ""
+		line: line
+		args: args
+	}
+}
+
+fun MakeField(name: String, typ: String, attrs: List[gen.AttrInfo], line: I64) -> gen.FieldInfo {
+	gen.FieldInfo{
+		name: name
+		line: line
+		typ: typ
+		resolvedType: typ
+		vis: .Pub
+		isLet: false
+		attrs: attrs
+	}
+}
+
+fun MakeSnapshotWithStructs(structs: List[gen.StructInfo]) -> gen.Snapshot {
+	gen.Snapshot{
+		schemaVersion: 1
+		projectDir: "."
+		modules: []
+		structs: structs
+		enums: []
+		functions: []
+	}
+}
+
+fun MakeUserSnapshot() -> gen.Snapshot {
+	let idField = MakeField("id", "I64", [MakeAttr("Id", [], 3)], 3)
+	let nameField = MakeField("userName", "String", [MakeAttr("Column", [gen.AttrArgInfo{ name: ""; value: "\"user_name\"" }], 4)], 4)
+	let emailField = MakeField("email", "String", [], 5)
+	let delField = MakeField("delFlag", "I64", [MakeAttr("SoftDelete", [gen.AttrArgInfo{ name: ""; value: "\"del_flag\"" }], 6)], 6)
+	let verField = MakeField("version", "I64", [MakeAttr("Version", [gen.AttrArgInfo{ name: ""; value: "\"version\"" }], 7)], 7)
+	let st = gen.StructInfo{
+		name: "SysUser"
+		modAlias: ""
+		file: "models.lin"
+		line: 1
+		vis: .Pub
+		attrs: [MakeAttr("Table", [gen.AttrArgInfo{ name: ""; value: "\"sys_user\"" }], 1)]
+		typeParams: []
+		fields: [idField, nameField, emailField, delField, verField]
+	}
+	MakeSnapshotWithStructs([st])
+}
+
+fun BuildSqlFile(count: I64) -> String {
+	let sb = StringBuilder.WithCapacity(count * 96)
+	var i: I64 = 0
+	for i < count {
+		sb.Append("-- name: FindItem")
+		sb.AppendI64(i)
+		sb.Append(" :many\nSELECT id, name FROM items WHERE tenant_id = :tenant_id AND score >= :min_score;\n\n")
+		i += 1
+	}
+	sb.Build()
+}
+
+// --- Layer 3: Concurrent --race test FIRST (C19) ---
+
+@Test
+fun TestConcurrentQueryWrapperAndSqlcRace(t: ^testing.Test) {
+	let sqlSrc = "-- name: GetUser :one\nSELECT id, name FROM sys_user WHERE id = :id AND tenant_id = :tenant_id\n-- name: UpdateUser :exec\nUPDATE sys_user SET name = :name WHERE id = :id AND version = :version\n"
+	let queries = match ParseSqlQueries(sqlSrc) {
+		.Ok(qs) => qs
+		.Err(e) => {
+			t.Fail("ParseSqlQueries failed: " + e.ToString())
+			return
+		}
+	}
+	let getQ = queries[0]
+	let allowed: List[String] = ["id", "created_at"]
+	let mock = db.MockDriver.New(.Postgres)
+	let database = mock.Database()
+
+	let workers: I64 = 4
+	let perWorker: I64 = 250
+	var handles: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < workers {
+		let wid = w
+		handles.Push(spawn {
+			var ok = true
+			var i: I64 = 0
+			for i < perWorker {
+				let bound = Map[String, db.DbValue].New()
+				bound.Set("id", db.DbValue.Int(wid * 1000 + i))
+				bound.Set("tenant_id", db.DbValue.Int(wid))
+				match CompileSqlQuery(getQ, .Postgres, bound) {
+					.Ok(b) => {
+						if b.params.Len() != 2 || !b.sql.Contains("$1") || !b.sql.Contains("$2") {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				let wrap = QueryWrapper.New("sys_user").EqInt("tenant_id", wid).Gt("id", sql_builder.SqlParam.Int(i)).OrderByAllowed("id", true, allowed.AsSlice()).Page(PageRequest.New(1, 20))
+				match wrap.BuildSelect(.Postgres) {
+					.Ok(sel) => {
+						if !sel.sql.Contains("LIMIT 20") || sel.params.Len() != 2 {
+							ok = false
+						}
+					}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				if i % 5 == 0 {
+					let upd = QueryWrapper.New("sys_user").SetText("name", "alice").EqInt("id", i).EqInt("version", 1)
+					match upd.BuildUpdate(.Postgres) {
+						.Ok(u) => {
+							match database.ExecBuilt(u) {
+								.Ok(_) => {}
+								.Err(_) => {
+									ok = false
+								}
+							}
+						}
+						.Err(_) => {
+							ok = false
+						}
+					}
+				}
+				i += 1
+			}
+			ok
+		})
+		w += 1
+	}
+
+	var allOk = true
+	for h in handles {
+		if !h.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "concurrent worker invariant failed")
+	t.Equal(mock.ActiveConns(), 0)
+}
+
+// --- Layer 1: Correctness & E2E ---
+
+@Test
+fun TestCustomAttrsApplyCleanly(t: ^testing.Test) {
+	let u = SampleUserEntity{
+		id: 7
+		userName: "lin"
+		delFlag: 0
+		version: 1
+	}
+	t.Equal(u.id, 7)
+	t.Equal(u.userName, "lin")
+	t.Equal(u.delFlag, 0)
+	t.Equal(u.version, 1)
+}
+
+@Test
+fun TestErrorKindsAndOptimisticLock(t: ^testing.Test) {
+	t.Equal(OrmErrorKind.InvalidAnnotation.ToString(), "InvalidAnnotation")
+	t.Equal(OrmErrorKind.InvalidSqlTemplate.ToString(), "InvalidSqlTemplate")
+	t.Equal(OrmErrorKind.UnsafeQuery.ToString(), "UnsafeQuery")
+	t.Equal(OrmErrorKind.OptimisticLockConflict.ToString(), "OptimisticLockConflict")
+	t.Equal(OrmErrorKind.NotFound.ToString(), "NotFound")
+	t.Equal(OrmErrorKind.Db.ToString(), "Db")
+	t.Equal(OrmErrorKind.LimitExceeded.ToString(), "LimitExceeded")
+	t.Assert(OrmErrorKind.UnsafeQuery == OrmErrorKind.UnsafeQuery, "Eq true")
+	t.Assert(!(OrmErrorKind.Db == OrmErrorKind.NotFound), "Eq false")
+
+	let fromNf = OrmError.FromDb(db.DbError.NotFound("missing"))
+	t.Equal(fromNf.kind, OrmErrorKind.NotFound)
+	let fromLim = OrmError.FromDb(db.DbError.LimitExceeded("too many"))
+	t.Equal(fromLim.kind, OrmErrorKind.LimitExceeded)
+	let fromOther = OrmError.FromDb(db.DbError.Query("boom"))
+	t.Equal(fromOther.kind, OrmErrorKind.Db)
+
+	let okLock = CheckOptimisticLock(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 }, "SysUser")
+	let okVal = match okLock {
+		.Ok(_) => true
+		.Err(_) => false
+	}
+	t.Assert(okVal, "rowsAffected == 1 should succeed")
+
+	let conflict = CheckOptimisticLock(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 }, "SysUser")
+	let conflictKind = match conflict {
+		.Ok(_) => ""
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(conflictKind, "OptimisticLockConflict")
+}
+
+@Test
+fun TestPageRequestAndPageResult(t: ^testing.Test) {
+	let limits = OrmLimits.Default()
+	let norm = match PageRequest.New(0, 0).Normalize(limits) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(norm.pageNum, 1)
+	t.Equal(norm.pageSize, 10)
+	t.Equal(norm.Offset(), 0)
+	t.Equal(norm.Limit(), 10)
+
+	let p2 = PageRequest.New(3, 25)
+	t.Equal(p2.Offset(), 50)
+	t.Equal(p2.Limit(), 25)
+
+	let page = PageResult[String].New(["a", "b"], 51, 2, 25)
+	t.Equal(page.TotalPages(), 3)
+	t.Assert(page.HasNext(), "page 2 of 3 has next")
+	t.Assert(page.HasPrev(), "page 2 of 3 has prev")
+	t.Assert(!page.IsEmpty(), "page non-empty")
+
+	let empty = PageResult[String].Empty(1, 10)
+	t.Equal(empty.TotalPages(), 0)
+	t.Assert(!empty.HasNext(), "empty has no next")
+	t.Assert(!empty.HasPrev(), "empty has no prev")
+	t.Assert(empty.IsEmpty(), "empty is empty")
+}
+
+@Test
+fun TestQueryWrapperSelectCountUpdateDeleteDialects(t: ^testing.Test) {
+	let allowed: List[String] = ["created_at", "id"]
+	let w = QueryWrapper.New("sys_user").Select(["id", "user_name"]).WithSoftDelete("del_flag", 0).Eq("tenant_id", sql_builder.SqlParam.Int(42)).Ne("status", sql_builder.SqlParam.Text("banned")).Gt("score", sql_builder.SqlParam.Int(10)).Lt("age", sql_builder.SqlParam.Int(65)).Like("user_name", "ali%").InInts("role_id", [1, 2, 3]).IsNull("deleted_at").OrderByAllowed("created_at", true, allowed.AsSlice()).Page(PageRequest.New(2, 15))
+
+	let pg = match w.BuildSelect(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(pg.sql.Contains("SELECT \"id\", \"user_name\" FROM \"sys_user\" WHERE "), "pg select head")
+	t.Assert(pg.sql.Contains("\"del_flag\" = $1"), "pg soft delete")
+	t.Assert(pg.sql.Contains("ORDER BY \"created_at\" DESC"), "pg order")
+	t.Assert(pg.sql.Contains("LIMIT 15 OFFSET 15"), "pg page")
+	t.Equal(pg.params.Len(), 9)
+
+	let my = match w.BuildSelect(.Mysql) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(my.sql.Contains("`sys_user`"), "mysql backticks")
+	t.Assert(my.sql.Contains("`del_flag` = ?"), "mysql placeholder")
+	t.Equal(my.params.Len(), 9)
+
+	let cnt = match w.BuildCount(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(cnt.sql.StartsWith("SELECT COUNT(*) FROM \"sys_user\" WHERE "), "count sql")
+	t.Equal(cnt.params.Len(), 9)
+
+	let upd = match QueryWrapper.New("sys_user").SetText("user_name", "bob").WithSoftDelete("del_flag", 0).EqInt("id", 7).BuildUpdate(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(upd.sql.Contains("UPDATE \"sys_user\" SET \"user_name\" = $1 WHERE \"del_flag\" = $2 AND \"id\" = $3"), "update sql: " + upd.sql)
+	t.Equal(upd.params.Len(), 3)
+
+	let del = match QueryWrapper.New("sys_user").EqInt("id", 7).BuildDelete(.Sqlite) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(del.sql, "DELETE FROM \"sys_user\" WHERE \"id\" = ?")
+	t.Equal(del.params.Len(), 1)
+
+	let sdel = match QueryWrapper.New("sys_user").EqInt("id", 7).BuildSoftDelete(.Mysql, "del_flag", 1) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(sdel.sql, "UPDATE `sys_user` SET `del_flag` = ? WHERE `id` = ?")
+	t.Equal(sdel.params.Len(), 2)
+}
+
+@Test
+fun TestParseAndCompileSqlQueriesThreeModesAndMockE2E(t: ^testing.Test) {
+	let src = "-- Header comment\r\n-- name: GetUserById :one\r\nSELECT id::bigint, name FROM sys_user WHERE id = :id AND owner_id = :id;\r\n\r\n-- name: ListActiveUsers :many\r\nSELECT id, name FROM sys_user WHERE del_flag = :del_flag ORDER BY id;\r\n\r\n-- name: RenameUser :exec\r\nUPDATE sys_user SET name = :name WHERE id = :id;\r\n"
+	let qs = match ParseSqlQueries(src) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(qs.Len(), 3)
+	t.Equal(qs[0].name, "GetUserById")
+	t.Equal(qs[0].kind, SqlCmdKind.One)
+	t.Equal(qs[0].paramNames.Len(), 1)
+	t.Equal(qs[0].paramNames[0], "id")
+	t.Equal(qs[1].kind, SqlCmdKind.Many)
+	t.Equal(qs[2].kind, SqlCmdKind.Exec)
+
+	let bound = Map[String, db.DbValue].New()
+	bound.Set("id", db.DbValue.Int(99))
+	let pg = match CompileSqlQuery(qs[0], .Postgres, bound) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(pg.sql, "SELECT id::bigint, name FROM sys_user WHERE id = $1 AND owner_id = $1;")
+	t.Equal(pg.params.Len(), 1)
+
+	let my = match CompileSqlQuery(qs[0], .Mysql, bound) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(my.sql, "SELECT id::bigint, name FROM sys_user WHERE id = ? AND owner_id = ?;")
+	t.Equal(my.params.Len(), 2)
+
+	// E2E via db.MockDriver
+	let mock = db.MockDriver.New(.Postgres)
+	let cols = [db.ColumnMeta.New("id", "bigint"), db.ColumnMeta.New("name", "text")]
+	mock.PushResult(db.QueryResult{
+		columns: cols
+		rows: [db.Row.New(cols, [.Int(99), .Text("alice")])]
+		rowsAffected: 0
+	})
+	let database = mock.Database()
+	let qres = match database.QueryBuilt(pg) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(qres.rows.Len(), 1)
+	let gotName = match qres.rows[0].GetStr("name") {
+		.Ok(s) => s
+		.Err(_) => ""
+	}
+	t.Equal(gotName, "alice")
+	let recorded = mock.RecordedSqls()
+	t.Equal(recorded.Len(), 1)
+	t.Equal(recorded[0], pg.sql)
+}
+
+@Test
+fun TestGenerateOrmFromSnapshotFullAndHardDelete(t: ^testing.Test) {
+	let out = GenerateOrmFromSnapshot(MakeUserSnapshot(), .Postgres)
+	t.Equal(out.diagnostics.Len(), 0)
+	let code = match out.files.Get("sys_user_orm.lin") {
+		.Some(c) => c
+		.None => {
+			t.Fail("missing generated sys_user_orm.lin")
+			return
+		}
+	}
+	t.Assert(code.Contains("pub const SYS_USER_TABLE: String = \"sys_user\""), "table const")
+	t.Assert(code.Contains("pub const SYS_USER_COL_USER_NAME: String = \"user_name\""), "column const")
+	t.Assert(code.Contains("pub fun SysUserFromRow(row: db.Row) -> SysUser ! db.DbError"), "FromRow")
+	t.Assert(code.Contains("pub fun SysUserInsert(entity: SysUser)"), "Insert")
+	t.Assert(code.Contains("pub fun SysUserSelectById(id: I64)"), "SelectById")
+	t.Assert(code.Contains("pub fun SysUserUpdateById(entity: SysUser)"), "UpdateById")
+	t.Assert(code.Contains("w.SetInt(SYS_USER_COL_VERSION, entity.version + 1)"), "optimistic lock increment")
+	t.Assert(code.Contains("w.EqInt(SYS_USER_COL_VERSION, entity.version)"), "optimistic lock where")
+	t.Assert(code.Contains("orm.CheckOptimisticLock(res, \"SysUser\")"), "optimistic lock conflict check")
+	t.Assert(code.Contains("w.BuildSoftDelete(db.DbDialect.Postgres, SYS_USER_COL_DEL_FLAG, 1)"), "soft delete")
+	t.Assert(code.Contains("pub fun SysUserSelectPage(req: orm.PageRequest, allowedOrder: Slice[String])"), "SelectPage")
+
+	// Entity without @Table arg defaults to snake_case, without @SoftDelete emits hard delete
+	let plain = gen.StructInfo{
+		name: "AuditLog"
+		modAlias: ""
+		file: "audit.lin"
+		line: 1
+		vis: .Pub
+		attrs: [MakeAttr("Table", [], 1)]
+		typeParams: []
+		fields: [MakeField("id", "I64", [MakeAttr("Id", [gen.AttrArgInfo{ name: "autoIncrement"; value: "false" }], 2)], 2), MakeField("msg", "String", [], 3)]
+	}
+	let plainOut = GenerateOrmFromSnapshot(MakeSnapshotWithStructs([plain]), .Mysql)
+	t.Equal(plainOut.diagnostics.Len(), 0)
+	let plainCode = match plainOut.files.Get("audit_log_orm.lin") {
+		.Some(c) => c
+		.None => {
+			t.Fail("missing audit_log_orm.lin")
+			return
+		}
+	}
+	t.Assert(plainCode.Contains("AUDIT_LOG_TABLE: String = \"audit_log\""), "default snake_case table")
+	t.Assert(plainCode.Contains("w.BuildDelete(db.DbDialect.Mysql)"), "hard delete")
+}
+
+@Test
+fun TestGenerateSqlcModule(t: ^testing.Test) {
+	let src = "-- name: find_user :one\nSELECT id FROM users WHERE id = :user_id\n-- name: list_all :many\nSELECT id FROM users\n-- name: delete_user :exec\nDELETE FROM users WHERE id = :user_id\n"
+	let qs = match ParseSqlQueries(src) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let code = match GenerateSqlcModule(qs, "users_repo") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(code.Contains("pub struct FindUserParams"), "params struct")
+	t.Assert(code.Contains("pub const FIND_USER_SQL: String ="), "sql const")
+	t.Assert(code.Contains("pub fun BuildFindUser(dialect: db.DbDialect, params: FindUserParams)"), "builder")
+	t.Assert(code.Contains("pub fun FindUser(database: db.Database, params: FindUserParams) -> db.Row ! orm.OrmError"), "one wrapper")
+	t.Assert(code.Contains("pub fun ListAll(database: db.Database) -> List[db.Row] ! orm.OrmError"), "many wrapper")
+	t.Assert(code.Contains("pub fun DeleteUser(database: db.Database, params: DeleteUserParams) -> db.ExecResult ! orm.OrmError"), "exec wrapper")
+	t.Assert(code.Contains("orm.OrmError.NotFound"), "one returns NotFound")
+}
+
+// --- Layer 2: Adversarial & Security Matrix ---
+
+@Test
+fun TestAdversarialSqlLexerSkipsQuotedStringsAndComments(t: ^testing.Test) {
+	let sql = "-- name: SafeLexer :one\n" + "SELECT ':not_a_param', 'it''s :also_fake', \":double_fake\", \"a\"\":b\", `:tick_fake`, `` `:t2` ``, val::text -- :line_comment_fake\n" + "/* block :comment_fake /* nested :nested_fake */ still :outer_fake */\n" + "FROM tbl WHERE real_id = :real_id AND note <> ':nope'\n"
+	let qs = match ParseSqlQueries(sql) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(qs.Len(), 1)
+	t.Equal(qs[0].paramNames.Len(), 1)
+	t.Equal(qs[0].paramNames[0], "real_id")
+
+	let bound = Map[String, db.DbValue].New()
+	bound.Set("real_id", db.DbValue.Int(77))
+	let compiled = match CompileSqlQuery(qs[0], .Postgres, bound) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(compiled.params.Len(), 1)
+	t.Assert(compiled.sql.Contains("':not_a_param'"), "single-quoted preserved")
+	t.Assert(compiled.sql.Contains("'it''s :also_fake'"), "escaped single-quoted preserved")
+	t.Assert(compiled.sql.Contains("\":double_fake\""), "double-quoted preserved")
+	t.Assert(compiled.sql.Contains("`:tick_fake`"), "backtick preserved")
+	t.Assert(compiled.sql.Contains("val::text"), "cast preserved")
+	t.Assert(compiled.sql.Contains("-- :line_comment_fake"), "line comment preserved")
+	t.Assert(compiled.sql.Contains("/* nested :nested_fake */"), "nested block comment preserved")
+	t.Assert(compiled.sql.Contains("real_id = $1"), "real param compiled")
+}
+
+@Test
+fun TestAdversarialUnclosedLiteralsAndMalformedHeaders(t: ^testing.Test) {
+	let badCases: List[String] = ["-- name: Q1 :one\nSELECT 'unclosed :a", "-- name: Q1 :one\nSELECT \"unclosed :a", "-- name: Q1 :one\nSELECT `unclosed :a", "-- name: Q1 :one\nSELECT /* unclosed :a", "-- name:  :one\nSELECT 1", "-- name: bad-name :one\nSELECT 1", "-- name: Q1 :stream\nSELECT 1", "-- name: Q1 :one extra\nSELECT 1", "-- name: Q1 :one\n   ", "-- name: Dup :one\nSELECT 1\n-- name: Dup :many\nSELECT 2"]
+	for bad in badCases {
+		let kind = match ParseSqlQueries(bad) {
+			.Ok(_) => "Ok"
+			.Err(e) => e.kind.ToString()
+		}
+		t.Equal(kind, "InvalidSqlTemplate")
+	}
+
+	// Missing bound parameter
+	let qs = match ParseSqlQueries("-- name: NeedParam :one\nSELECT * FROM t WHERE a = :a AND b = :b") {
+		.Ok(list) => list
+		.Err(_) => {
+			t.Fail("unexpected parse error")
+			return
+		}
+	}
+	let partial = Map[String, db.DbValue].New()
+	partial.Set("a", db.DbValue.Int(1))
+	let missKind = match CompileSqlQuery(qs[0], .Postgres, partial) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(missKind, "InvalidSqlTemplate")
+}
+
+@Test
+fun TestAdversarialUnsafeQueryGuards(t: ^testing.Test) {
+	let allowed: List[String] = ["id", "created_at"]
+
+	let updNoWhere = match QueryWrapper.New("users").SetText("name", "x").BuildUpdate(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(updNoWhere, "UnsafeQuery")
+
+	let updNoSet = match QueryWrapper.New("users").EqInt("id", 1).BuildUpdate(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(updNoSet, "UnsafeQuery")
+
+	let delNoWhere = match QueryWrapper.New("users").BuildDelete(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(delNoWhere, "UnsafeQuery")
+
+	let sdelNoWhere = match QueryWrapper.New("users").BuildSoftDelete(.Postgres, "del_flag", 1) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(sdelNoWhere, "UnsafeQuery")
+
+	let injOrder = match QueryWrapper.New("users").OrderByAllowed("id; DROP TABLE users", false, allowed.AsSlice()).BuildSelect(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(injOrder, "UnsafeQuery")
+
+	let nonAllowOrder = match QueryWrapper.New("users").OrderByAllowed("password_hash", false, allowed.AsSlice()).BuildSelect(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(nonAllowOrder, "UnsafeQuery")
+
+	let unvalidatedPageOrder = match QueryWrapper.New("users").Page(PageRequest.New(1, 10).WithOrder("password_hash", true)).BuildSelect(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(unvalidatedPageOrder, "UnsafeQuery")
+
+	let badTable = match QueryWrapper.New("users; DROP TABLE x").EqInt("id", 1).BuildSelect(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(badTable, "UnsafeQuery")
+
+	let badCol = match QueryWrapper.New("users").EqInt("id = 1 OR 1=1 --", 1).BuildSelect(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(badCol, "UnsafeQuery")
+}
+
+@Test
+fun TestAdversarialLimitsDualSided(t: ^testing.Test) {
+	// maxPageSize exact boundary
+	let pageLim = OrmLimits{ maxPageSize: 50 }
+	let pageOk = match PageRequest.New(1, 50).Normalize(pageLim) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(pageOk, "Ok")
+	let pageOver = match PageRequest.New(1, 51).Normalize(pageLim) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(pageOver, "LimitExceeded")
+
+	// maxQueries exact boundary
+	let twoSql = BuildSqlFile(2)
+	let qOk = match ParseSqlQueriesWithLimits(twoSql, OrmLimits{ maxQueries: 2 }) {
+		.Ok(list) => list.Len()
+		.Err(_) => -1
+	}
+	t.Equal(qOk, 2)
+	let qOver = match ParseSqlQueriesWithLimits(twoSql, OrmLimits{ maxQueries: 1 }) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(qOver, "LimitExceeded")
+
+	// maxSqlFileBytes exact boundary
+	let fileOk = match ParseSqlQueriesWithLimits(twoSql, OrmLimits{ maxSqlFileBytes: twoSql.Len() }) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(fileOk, "Ok")
+	let fileOver = match ParseSqlQueriesWithLimits(twoSql, OrmLimits{ maxSqlFileBytes: twoSql.Len() - 1 }) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(fileOver, "LimitExceeded")
+
+	// maxParams exact boundary
+	let paramSql = "-- name: P :one\nSELECT * FROM t WHERE a = :a AND b = :b"
+	let pOk = match ParseSqlQueriesWithLimits(paramSql, OrmLimits{ maxParams: 2 }) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(pOk, "Ok")
+	let pOver = match ParseSqlQueriesWithLimits(paramSql, OrmLimits{ maxParams: 1 }) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(pOver, "LimitExceeded")
+
+	// maxConditions exact boundary
+	let w2 = QueryWrapper.New("items").WithLimits(OrmLimits{ maxConditions: 2 }).EqInt("a", 1).EqInt("b", 2)
+	let cOk = match w2.BuildSelect(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(cOk, "Ok")
+	let cOver = match w2.EqInt("c", 3).BuildSelect(.Postgres) {
+		.Ok(_) => "Ok"
+		.Err(e) => e.kind.ToString()
+	}
+	t.Equal(cOver, "LimitExceeded")
+}
+
+@Test
+fun TestAdversarialCodegenDiagnostics(t: ^testing.Test) {
+	let badTable = gen.StructInfo{
+		name: "Bad"
+		modAlias: ""
+		file: "bad.lin"
+		line: 1
+		vis: .Pub
+		attrs: [MakeAttr("Table", [gen.AttrArgInfo{ name: ""; value: "\"bad;table\"" }], 1)]
+		typeParams: []
+		fields: [MakeField("id", "I64", [], 2)]
+	}
+	let badVer = gen.StructInfo{
+		name: "BadVer"
+		modAlias: ""
+		file: "bad.lin"
+		line: 10
+		vis: .Pub
+		attrs: [MakeAttr("Table", [gen.AttrArgInfo{ name: ""; value: "\"bad_ver\"" }], 10)]
+		typeParams: []
+		fields: [MakeField("id1", "I64", [MakeAttr("Id", [], 11)], 11), MakeField("id2", "I64", [MakeAttr("Id", [], 12)], 12), MakeField("ver", "String", [MakeAttr("Version", [], 13)], 13)]
+	}
+	let out = GenerateOrmFromSnapshot(MakeSnapshotWithStructs([badTable, badVer]), .Postgres)
+	t.Equal(out.files.Len(), 0)
+	t.Assert(out.diagnostics.Len() >= 3, "expected at least 3 diagnostics")
+}
+
+// --- Layer 3: Stress (100 SQL templates + 1000 QueryWrapper builds) ---
+
+@Test
+fun TestStress100SqlTemplatesAnd1000Wrappers(t: ^testing.Test) {
+	let sqlFile = BuildSqlFile(100)
+	let queries = match ParseSqlQueries(sqlFile) {
+		.Ok(list) => list
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(queries.Len(), 100)
+
+	let bound = Map[String, db.DbValue].New()
+	bound.Set("tenant_id", db.DbValue.Int(10))
+	bound.Set("min_score", db.DbValue.Int(50))
+
+	var i: I64 = 0
+	for i < queries.Len() {
+		let pg = match CompileSqlQuery(queries[i], .Postgres, bound) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(pg.params.Len(), 2)
+		t.Assert(pg.sql.Contains("$1") && pg.sql.Contains("$2"), "pg compiled")
+		let my = match CompileSqlQuery(queries[i], .Mysql, bound) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		t.Equal(my.params.Len(), 2)
+		t.Assert(my.sql.Contains("?"), "mysql compiled")
+		i += 1
+	}
+
+	let allowed: List[String] = ["id", "score"]
+	var totalParams: I64 = 0
+	var j: I64 = 0
+	for j < 1000 {
+		let w = QueryWrapper.New("items").Select(["id", "name"]).EqInt("tenant_id", j % 8).Gt("score", sql_builder.SqlParam.Int(j)).OrderByAllowed("score", true, allowed.AsSlice()).Page(PageRequest.New(j % 5 + 1, 20))
+		match w.BuildSelect(.Postgres) {
+			.Ok(b) => {
+				totalParams += b.params.Len()
+			}
+			.Err(e) => {
+				t.Fail(e.ToString())
+				return
+			}
+		}
+		j += 1
+	}
+	t.Equal(totalParams, 2000)
+}

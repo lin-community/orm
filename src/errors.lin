@@ -1,0 +1,239 @@
+//! Structured ORM errors, safety budgets, identifier validation, and optimistic-lock helpers.
+
+import db
+import sql_builder
+
+/// Classification of errors returned by `lin-community/orm`.
+pub enum OrmErrorKind {
+	InvalidAnnotation
+	InvalidSqlTemplate
+	UnsafeQuery
+	OptimisticLockConflict
+	NotFound
+	Db
+	LimitExceeded
+}
+
+def OrmErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.InvalidAnnotation => "InvalidAnnotation"
+			.InvalidSqlTemplate => "InvalidSqlTemplate"
+			.UnsafeQuery => "UnsafeQuery"
+			.OptimisticLockConflict => "OptimisticLockConflict"
+			.NotFound => "NotFound"
+			.Db => "Db"
+			.LimitExceeded => "LimitExceeded"
+		}
+	}
+}
+
+def OrmErrorKind: Eq {
+	pub fun Eq(self, other: OrmErrorKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+}
+
+/// Structured error returned by ORM query builders, SQL-template tools, and execution helpers.
+pub struct OrmError {
+	pub kind: OrmErrorKind
+	pub message: String
+}
+
+def OrmError {
+	/// Constructs an `OrmError` with an explicit kind and message.
+	pub fun New(kind: OrmErrorKind, message: String) -> OrmError {
+		OrmError{ kind: kind; message: message }
+	}
+
+	/// Constructs an `InvalidAnnotation` error.
+	pub fun InvalidAnnotation(message: String) -> OrmError {
+		OrmError{ kind: .InvalidAnnotation; message: message }
+	}
+
+	/// Constructs an `InvalidSqlTemplate` error.
+	pub fun InvalidSqlTemplate(message: String) -> OrmError {
+		OrmError{ kind: .InvalidSqlTemplate; message: message }
+	}
+
+	/// Constructs an `UnsafeQuery` error.
+	pub fun UnsafeQuery(message: String) -> OrmError {
+		OrmError{ kind: .UnsafeQuery; message: message }
+	}
+
+	/// Constructs an `OptimisticLockConflict` error.
+	pub fun OptimisticLockConflict(message: String) -> OrmError {
+		OrmError{ kind: .OptimisticLockConflict; message: message }
+	}
+
+	/// Constructs a `NotFound` error.
+	pub fun NotFound(message: String) -> OrmError {
+		OrmError{ kind: .NotFound; message: message }
+	}
+
+	/// Constructs a `Db` error.
+	pub fun Db(message: String) -> OrmError {
+		OrmError{ kind: .Db; message: message }
+	}
+
+	/// Constructs a `LimitExceeded` error.
+	pub fun LimitExceeded(message: String) -> OrmError {
+		OrmError{ kind: .LimitExceeded; message: message }
+	}
+
+	/// Wraps a `db.DbError` into an `OrmError`, mapping `.NotFound` and `.LimitExceeded`.
+	pub fun FromDb(err: db.DbError) -> OrmError {
+		let kind = match err.kind {
+			.NotFound => OrmErrorKind.NotFound
+			.LimitExceeded => OrmErrorKind.LimitExceeded
+			_ => OrmErrorKind.Db
+		}
+		OrmError{ kind: kind; message: err.ToString() }
+	}
+
+	/// Wraps a `sql_builder.SqlBuilderError` into an `OrmError`.
+	pub fun FromSqlBuilder(err: sql_builder.SqlBuilderError) -> OrmError {
+		let kind = match err.kind {
+			.UnsafeUpdateWithoutWhere => OrmErrorKind.UnsafeQuery
+			.LimitExceeded => OrmErrorKind.LimitExceeded
+			.InvalidIdentifier => OrmErrorKind.UnsafeQuery
+			_ => OrmErrorKind.InvalidSqlTemplate
+		}
+		OrmError{ kind: kind; message: err.ToString() }
+	}
+}
+
+def OrmError: ToString {
+	pub fun ToString(self) -> String {
+		if self.message.Len() == 0 { return "orm " + self.kind.ToString() }
+		"orm " + self.kind.ToString() + ": " + self.message
+	}
+}
+
+/// Pre-allocation and structural safety budgets enforced across ORM operations.
+pub struct OrmLimits {
+	pub maxSqlFileBytes: I64 = 1048576
+	pub maxQueries: I64 = 1024
+	pub maxParams: I64 = 4096
+	pub maxPageSize: I64 = 1000
+	pub maxConditions: I64 = 256
+	pub maxColumns: I64 = 256
+	pub maxEntities: I64 = 512
+}
+
+def OrmLimits {
+	/// Returns default safety budgets.
+	pub fun Default() -> OrmLimits {
+		OrmLimits{}
+	}
+
+	/// Validates that every configured budget is strictly positive.
+	pub fun Validate(self) -> Unit ! OrmError {
+		if self.maxSqlFileBytes <= 0 {
+			return .Err(OrmError.LimitExceeded("maxSqlFileBytes must be positive"))
+		}
+		if self.maxQueries <= 0 {
+			return .Err(OrmError.LimitExceeded("maxQueries must be positive"))
+		}
+		if self.maxParams <= 0 {
+			return .Err(OrmError.LimitExceeded("maxParams must be positive"))
+		}
+		if self.maxPageSize <= 0 {
+			return .Err(OrmError.LimitExceeded("maxPageSize must be positive"))
+		}
+		if self.maxConditions <= 0 {
+			return .Err(OrmError.LimitExceeded("maxConditions must be positive"))
+		}
+		if self.maxColumns <= 0 {
+			return .Err(OrmError.LimitExceeded("maxColumns must be positive"))
+		}
+		if self.maxEntities <= 0 {
+			return .Err(OrmError.LimitExceeded("maxEntities must be positive"))
+		}
+		.Ok(.())
+	}
+}
+
+/// Returns `true` if `b` is an ASCII identifier start byte (`A..Z`, `a..z`, `_`).
+@NoGC
+fun IsIdentStartByte(b: U8) -> Bool {
+	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b == b'_'
+}
+
+/// Returns `true` if `b` is an ASCII identifier continuation byte (`A..Z`, `a..z`, `0..9`, `_`).
+@NoGC
+fun IsIdentContByte(b: U8) -> Bool {
+	IsIdentStartByte(b) || b >= b'0' && b <= b'9'
+}
+
+/// Strictly validates a SQL table or column identifier against `[A-Za-z_][A-Za-z0-9_]*`
+/// with at most one dot separator (`schema.table` or `table.column`) and length <= 128 bytes.
+pub fun CheckIdent(name: String) -> Unit ! OrmError {
+	let bytes = name.Bytes()
+	let n = bytes.Len()
+	if n == 0 { return .Err(OrmError.UnsafeQuery("identifier must not be empty")) }
+	if n > 128 { return .Err(OrmError.UnsafeQuery("identifier exceeds 128 bytes")) }
+	var dots: I64 = 0
+	var segLen: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == b'.' {
+			if segLen == 0 {
+				return .Err(OrmError.UnsafeQuery("identifier contains empty segment: " + name))
+			}
+			dots += 1
+			if dots > 1 {
+				return .Err(OrmError.UnsafeQuery("identifier supports at most 2 segments: " + name))
+			}
+			segLen = 0
+		} else if segLen == 0 {
+			if !IsIdentStartByte(b) {
+				return .Err(OrmError.UnsafeQuery("invalid identifier start character in: " + name))
+			}
+			segLen += 1
+		} else {
+			if !IsIdentContByte(b) {
+				return .Err(OrmError.UnsafeQuery("invalid identifier character in: " + name))
+			}
+			segLen += 1
+		}
+		i += 1
+	}
+	if segLen == 0 {
+		return .Err(OrmError.UnsafeQuery("identifier contains trailing dot: " + name))
+	}
+	.Ok(.())
+}
+
+/// Validates a single unqualified identifier `[A-Za-z_][A-Za-z0-9_]*` (length <= 128 bytes).
+pub fun CheckSimpleIdent(name: String, label: String) -> Unit ! OrmError {
+	let bytes = name.Bytes()
+	let n = bytes.Len()
+	if n == 0 {
+		return .Err(OrmError.InvalidSqlTemplate(label + " must not be empty"))
+	}
+	if n > 128 {
+		return .Err(OrmError.InvalidSqlTemplate(label + " exceeds 128 bytes"))
+	}
+	if !IsIdentStartByte(bytes[0]) {
+		return .Err(OrmError.InvalidSqlTemplate(label + " must start with ASCII letter or '_': " + name))
+	}
+	var i: I64 = 1
+	for i < n {
+		if !IsIdentContByte(bytes[i]) {
+			return .Err(OrmError.InvalidSqlTemplate(label + " contains invalid character: " + name))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Verifies an optimistic-lock `UPDATE`/`DELETE` affected at least one row.
+/// Returns `.OptimisticLockConflict` when `res.rowsAffected == 0`.
+pub fun CheckOptimisticLock(res: db.ExecResult, entityName: String) -> Unit ! OrmError {
+	if res.rowsAffected == 0 {
+		return .Err(OrmError.OptimisticLockConflict("optimistic lock conflict on " + entityName + " (rowsAffected = 0)"))
+	}
+	.Ok(.())
+}

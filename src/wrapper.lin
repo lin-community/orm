@@ -1,0 +1,438 @@
+//! Fluent `QueryWrapper` backed by `sql_builder` with strict allowlist sorting and full-table write guards.
+
+import std.strings
+import db
+import sql_builder
+
+fun CloneWrapperList[T](items: List[T]) -> List[T] {
+	let out = List[T].WithCapacity(items.Len())
+	out.AppendSlice(items.AsSlice())
+	out
+}
+
+fun AppendWrapperOne[T](items: List[T], val: T) -> List[T] {
+	let out = List[T].WithCapacity(items.Len() + 1)
+	out.AppendSlice(items.AsSlice())
+	out.Push(val)
+	out
+}
+
+fun IsAllowedColumn(col: String, allowed: Slice[String]) -> Bool {
+	var i: I64 = 0
+	for i < allowed.Len() {
+		if allowed[i] == col { return true }
+		i += 1
+	}
+	false
+}
+
+/// Immutable fluent query wrapper targeting a single SQL table.
+///
+/// All predicate values bind as parameters through `sql_builder.Cond`.
+/// `BuildUpdate` and `BuildDelete` strictly reject queries without a `WHERE` clause (`.UnsafeQuery`).
+pub struct QueryWrapper {
+	table: String
+	columns: List[String]
+	wheres: List[sql_builder.Cond]
+	sets: List[sql_builder.SetClause]
+	orderBy: ?sql_builder.OrderBy
+	orderErr: ?OrmError
+	page: ?PageRequest
+	pageErr: ?OrmError
+	softDeleteCol: String
+	softDeleteActiveVal: I64
+	limits: OrmLimits
+}
+
+def QueryWrapper {
+	/// Creates a new `QueryWrapper` targeting `table`.
+	pub fun New(table: String) -> QueryWrapper {
+		QueryWrapper{
+			table: table
+			columns: []
+			wheres: []
+			sets: []
+			orderBy: .None
+			orderErr: .None
+			page: .None
+			pageErr: .None
+			softDeleteCol: ""
+			softDeleteActiveVal: 0
+			limits: OrmLimits.Default()
+		}
+	}
+
+	/// Overrides the safety budgets enforced when building SQL.
+	pub fun WithLimits(self, limits: OrmLimits) -> QueryWrapper {
+		var w = self
+		w.limits = limits
+		w
+	}
+
+	/// Replaces the projected column list (`SELECT *` when empty).
+	pub fun Select(self, columns: List[String]) -> QueryWrapper {
+		var w = self
+		w.columns = CloneWrapperList[String](columns)
+		w
+	}
+
+	/// Appends a single `column = value` assignment used by `BuildUpdate`.
+	pub fun Set(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper {
+		var w = self
+		w.sets = AppendWrapperOne[sql_builder.SetClause](self.sets, sql_builder.SetClause.New(col, val))
+		w
+	}
+
+	/// Appends a `column = int` assignment used by `BuildUpdate`.
+	pub fun SetInt(self, col: String, val: I64) -> QueryWrapper {
+		self.Set(col, sql_builder.SqlParam.Int(val))
+	}
+
+	/// Appends a `column = text` assignment used by `BuildUpdate`.
+	pub fun SetText(self, col: String, val: String) -> QueryWrapper {
+		self.Set(col, sql_builder.SqlParam.Text(val))
+	}
+
+	/// Appends a `column = bool` assignment used by `BuildUpdate`.
+	pub fun SetBool(self, col: String, val: Bool) -> QueryWrapper {
+		self.Set(col, sql_builder.SqlParam.Bool(val))
+	}
+
+	/// Appends a `column = NULL` assignment used by `BuildUpdate`.
+	pub fun SetNull(self, col: String) -> QueryWrapper {
+		self.Set(col, sql_builder.SqlParam.Null)
+	}
+
+	/// Enables soft-delete filtering (`col = activeVal`) on generated `SELECT` / `COUNT` / `UPDATE` / `DELETE`.
+	pub fun WithSoftDelete(self, col: String, activeVal: I64) -> QueryWrapper {
+		var w = self
+		w.softDeleteCol = col
+		w.softDeleteActiveVal = activeVal
+		w
+	}
+
+	/// Appends `col = val`.
+	pub fun Eq(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.Eq(col, val))
+		w
+	}
+
+	/// Appends `col = int`.
+	pub fun EqInt(self, col: String, val: I64) -> QueryWrapper {
+		self.Eq(col, sql_builder.SqlParam.Int(val))
+	}
+
+	/// Appends `col = text`.
+	pub fun EqText(self, col: String, val: String) -> QueryWrapper {
+		self.Eq(col, sql_builder.SqlParam.Text(val))
+	}
+
+	/// Appends `col <> val`.
+	pub fun Ne(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.Ne(col, val))
+		w
+	}
+
+	/// Appends `col > val`.
+	pub fun Gt(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.Gt(col, val))
+		w
+	}
+
+	/// Appends `col >= val`.
+	pub fun Gte(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.Gte(col, val))
+		w
+	}
+
+	/// Appends `col < val`.
+	pub fun Lt(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.Lt(col, val))
+		w
+	}
+
+	/// Appends `col <= val`.
+	pub fun Lte(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.Lte(col, val))
+		w
+	}
+
+	/// Appends `col LIKE pattern` (bound as a parameter).
+	pub fun Like(self, col: String, pattern: String) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.Like(col, sql_builder.SqlParam.Text(pattern)))
+		w
+	}
+
+	/// Appends `col IN (vals...)` with each integer bound as a parameter.
+	pub fun InInts(self, col: String, vals: List[I64]) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.InInts(col, vals))
+		w
+	}
+
+	/// Appends `col IS NULL`.
+	pub fun IsNull(self, col: String) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.IsNull(col))
+		w
+	}
+
+	/// Appends `col IS NOT NULL`.
+	pub fun IsNotNull(self, col: String) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.IsNotNull(col))
+		w
+	}
+
+	/// Validates `col` strictly against `allowed` and sets the `ORDER BY` clause.
+	/// Rejects empty, malformed, or non-allowlisted columns with `OrmErrorKind.UnsafeQuery` at build time.
+	pub fun OrderByAllowed(self, col: String, desc: Bool, allowed: Slice[String]) -> QueryWrapper {
+		var w = self
+		if let .Err(e) = CheckIdent(col) {
+			w.orderBy = .None
+			w.orderErr = .Some(OrmError.UnsafeQuery("invalid ORDER BY column: " + e.message))
+			return w
+		}
+		if !IsAllowedColumn(col, allowed) {
+			w.orderBy = .None
+			w.orderErr = .Some(OrmError.UnsafeQuery("ORDER BY column not in allowlist: " + col))
+			return w
+		}
+		w.orderErr = .None
+		w.orderBy = .Some(sql_builder.OrderBy{ column: col; descending: desc })
+		w
+	}
+
+	/// Applies pagination (`LIMIT`/`OFFSET`) from `req`.
+	///
+	/// If `req.orderBy` is non-empty and has not already been validated via `OrderByAllowed`,
+	/// build fails with `OrmErrorKind.UnsafeQuery` to prevent unvalidated `ORDER BY` injection.
+	pub fun Page(self, req: PageRequest) -> QueryWrapper {
+		var w = self
+		w.page = .Some(req)
+		w.pageErr = .None
+		if req.orderBy.Len() > 0 {
+			let alreadyValidated = match self.orderBy {
+				.Some(ob) => ob.column == req.orderBy
+				.None => false
+			}
+			if !alreadyValidated {
+				w.pageErr = .Some(OrmError.UnsafeQuery("PageRequest.orderBy requires OrderByAllowed allowlist validation: " + req.orderBy))
+			}
+		}
+		w
+	}
+
+	/// Applies pagination from `req` and allowlist-validates `req.orderBy` when non-empty.
+	pub fun OrderByPageAllowed(self, req: PageRequest, allowed: Slice[String]) -> QueryWrapper {
+		var w = self
+		if req.orderBy.Len() > 0 {
+			w = w.OrderByAllowed(req.orderBy, req.desc, allowed)
+		}
+		w.Page(req)
+	}
+
+	fun ValidateCommon(self) -> Unit ! OrmError {
+		try self.limits.Validate()
+		try CheckIdent(self.table)
+		if self.columns.Len() > self.limits.maxColumns {
+			return .Err(OrmError.LimitExceeded("column count exceeds maxColumns (" + self.limits.maxColumns.ToString() + ")"))
+		}
+		if self.wheres.Len() > self.limits.maxConditions {
+			return .Err(OrmError.LimitExceeded("condition count exceeds maxConditions (" + self.limits.maxConditions.ToString() + ")"))
+		}
+		var ci: I64 = 0
+		for ci < self.columns.Len() {
+			if self.columns[ci] != "*" {
+				try CheckIdent(self.columns[ci])
+			}
+			ci += 1
+		}
+		var si: I64 = 0
+		for si < self.sets.Len() {
+			try CheckIdent(self.sets[si].column)
+			si += 1
+		}
+		if self.softDeleteCol.Len() > 0 {
+			try CheckIdent(self.softDeleteCol)
+		}
+		try self.ValidateWhereIdents()
+		.Ok(.())
+	}
+
+	fun ValidateWhereIdents(self) -> Unit ! OrmError {
+		var i: I64 = 0
+		for i < self.wheres.Len() {
+			match self.wheres[i] {
+				.Eq(col, _) => try CheckIdent(col)
+				.Ne(col, _) => try CheckIdent(col)
+				.Lt(col, _) => try CheckIdent(col)
+				.Lte(col, _) => try CheckIdent(col)
+				.Gt(col, _) => try CheckIdent(col)
+				.Gte(col, _) => try CheckIdent(col)
+				.In(col, _) => try CheckIdent(col)
+				.NotIn(col, _) => try CheckIdent(col)
+				.Like(col, _) => try CheckIdent(col)
+				.IsNull(col) => try CheckIdent(col)
+				.IsNotNull(col) => try CheckIdent(col)
+				.Between(col, _, _) => try CheckIdent(col)
+				_ => {}
+			}
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	fun SqlBuilderLimits(self) -> sql_builder.SqlLimits {
+		sql_builder.SqlLimits{
+			maxParams: self.limits.maxParams
+			maxColumns: self.limits.maxColumns
+			maxJoins: 32
+			maxSubqueryDepth: 16
+			maxSqlBytes: 262144
+		}
+	}
+
+	/// Renders a parameterized `SELECT` statement for `dialect`.
+	pub fun BuildSelect(self, dialect: db.DbDialect) -> sql_builder.BuiltSql ! OrmError {
+		try self.ValidateCommon()
+		if let .Some(oe) = self.orderErr {
+			return .Err(oe)
+		}
+		if let .Some(pe) = self.pageErr {
+			return .Err(pe)
+		}
+		var sb = sql_builder.SelectBuilder.New().From(self.table)
+		if self.columns.Len() > 0 {
+			sb = sb.Columns(self.columns)
+		}
+		if self.softDeleteCol.Len() > 0 {
+			sb = sb.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+		}
+		var i: I64 = 0
+		for i < self.wheres.Len() {
+			sb = sb.Where(self.wheres[i])
+			i += 1
+		}
+		if let .Some(ob) = self.orderBy {
+			sb = sb.OrderBy(ob)
+		}
+		if let .Some(req) = self.page {
+			let norm = try req.Normalize(self.limits)
+			sb = sb.Limit(norm.Limit()).Offset(norm.Offset())
+		}
+		match sb.BuildWith(dialect.ToSqlBuilder(), self.SqlBuilderLimits()) {
+			.Ok(built) => .Ok(built)
+			.Err(e) => .Err(OrmError.FromSqlBuilder(e))
+		}
+	}
+
+	/// Renders a parameterized `SELECT COUNT(*)` statement matching this wrapper's filters.
+	pub fun BuildCount(self, dialect: db.DbDialect) -> sql_builder.BuiltSql ! OrmError {
+		try self.ValidateCommon()
+		let sb = StringBuilder.WithCapacity(128)
+		let params = List[sql_builder.SqlParam].WithCapacity(self.wheres.Len() + 1)
+		let sbDialect = dialect.ToSqlBuilder()
+		let qTable = match sql_builder.QuoteIdent(sbDialect, self.table) {
+			.Ok(q) => q
+			.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
+		}
+		sb.Append("SELECT COUNT(*) FROM ")
+		sb.Append(qTable)
+		var helper = sql_builder.SelectBuilder.New().From(self.table)
+		if self.softDeleteCol.Len() > 0 {
+			helper = helper.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+		}
+		var i: I64 = 0
+		for i < self.wheres.Len() {
+			helper = helper.Where(self.wheres[i])
+			i += 1
+		}
+		let builtAll = match helper.BuildWith(sbDialect, self.SqlBuilderLimits()) {
+			.Ok(b) => b
+			.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
+		}
+		if self.wheres.Len() > 0 || self.softDeleteCol.Len() > 0 {
+			let marker = " WHERE "
+			if let .Some(idx) = builtAll.sql.IndexOf(marker) {
+				let tailBytes = builtAll.sql.Bytes()[idx..builtAll.sql.Len()]
+				sb.AppendSlice(tailBytes)
+			}
+			var pi: I64 = 0
+			for pi < builtAll.params.Len() {
+				params.Push(builtAll.params[pi])
+				pi += 1
+			}
+		}
+		.Ok(sql_builder.BuiltSql{ sql: sb.Build(); params: params })
+	}
+
+	/// Renders a parameterized `UPDATE` statement for `dialect`.
+	///
+	/// Strictly rejects calls without any `WHERE` predicate (`.UnsafeQuery`) or without any `Set(...)` assignment.
+	pub fun BuildUpdate(self, dialect: db.DbDialect) -> sql_builder.BuiltSql ! OrmError {
+		try self.ValidateCommon()
+		if self.sets.Len() == 0 {
+			return .Err(OrmError.UnsafeQuery("UPDATE requires at least one Set(...) assignment"))
+		}
+		if self.wheres.Len() == 0 {
+			return .Err(OrmError.UnsafeQuery("UPDATE without WHERE is forbidden"))
+		}
+		var ub = sql_builder.UpdateBuilder.New().Table(self.table)
+		var si: I64 = 0
+		for si < self.sets.Len() {
+			ub = ub.Set(self.sets[si].column, self.sets[si].value)
+			si += 1
+		}
+		if self.softDeleteCol.Len() > 0 {
+			ub = ub.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+		}
+		var wi: I64 = 0
+		for wi < self.wheres.Len() {
+			ub = ub.Where(self.wheres[wi])
+			wi += 1
+		}
+		match ub.BuildWith(dialect.ToSqlBuilder(), self.SqlBuilderLimits()) {
+			.Ok(built) => .Ok(built)
+			.Err(e) => .Err(OrmError.FromSqlBuilder(e))
+		}
+	}
+
+	/// Renders a parameterized `DELETE` statement for `dialect`.
+	///
+	/// Strictly rejects calls without any `WHERE` predicate (`.UnsafeQuery`).
+	pub fun BuildDelete(self, dialect: db.DbDialect) -> sql_builder.BuiltSql ! OrmError {
+		try self.ValidateCommon()
+		if self.wheres.Len() == 0 {
+			return .Err(OrmError.UnsafeQuery("DELETE without WHERE is forbidden"))
+		}
+		var del = sql_builder.DeleteBuilder.New().From(self.table)
+		if self.softDeleteCol.Len() > 0 {
+			del = del.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+		}
+		var wi: I64 = 0
+		for wi < self.wheres.Len() {
+			del = del.Where(self.wheres[wi])
+			wi += 1
+		}
+		match del.BuildWith(dialect.ToSqlBuilder(), self.SqlBuilderLimits()) {
+			.Ok(built) => .Ok(built)
+			.Err(e) => .Err(OrmError.FromSqlBuilder(e))
+		}
+	}
+
+	/// Renders a parameterized soft-delete `UPDATE` statement setting `col = deletedVal`.
+	///
+	/// Strictly rejects calls without any `WHERE` predicate (`.UnsafeQuery`).
+	pub fun BuildSoftDelete(self, dialect: db.DbDialect, col: String, deletedVal: I64) -> sql_builder.BuiltSql ! OrmError {
+		try CheckIdent(col)
+		self.SetInt(col, deletedVal).BuildUpdate(dialect)
+	}
+}

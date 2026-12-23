@@ -1,0 +1,511 @@
+//! MyBatis-Plus style `std.gen` entity code generator for `@Table` structs.
+//!
+//! Calls `gen_kit.*` directly without module-alias indirection (avoiding `#ISSUE-072`).
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)
+
+import std.gen
+import std.strings
+import db
+import gen_kit
+
+struct EntityFieldMeta {
+	fieldName: String
+	columnName: String
+	linType: String
+	isId: Bool
+	autoIncrement: Bool
+	insertable: Bool
+	updatable: Bool
+	isSoftDelete: Bool
+	deletedValue: I64
+	activeValue: I64
+	isVersion: Bool
+	line: I64
+}
+
+fun StripAttrQuotes(raw: String) -> String {
+	let t = raw.Trim()
+	let bytes = t.Bytes()
+	let n = bytes.Len()
+	if n >= 2 && bytes[0] == b'"' && bytes[n - 1] == b'"' {
+		return String.FromBytes(bytes[1..n - 1])
+	}
+	t
+}
+
+fun ParseAttrBool(raw: String, fallback: Bool) -> Bool {
+	let t = raw.Trim()
+	if t == "true" { return true }
+	if t == "false" { return false }
+	fallback
+}
+
+fun ParseAttrI64(raw: String, fallback: I64) -> I64 {
+	let t = raw.Trim()
+	let bytes = t.Bytes()
+	let n = bytes.Len()
+	if n == 0 { return fallback }
+	var i: I64 = 0
+	var neg = false
+	if bytes[0] == b'-' {
+		neg = true
+		i = 1
+	} else if bytes[0] == b'+' {
+		i = 1
+	}
+	if i >= n { return fallback }
+	var acc: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b < b'0' || b > b'9' { return fallback }
+		let d = (b - b'0') as I64
+		if neg {
+			if acc < (-9223372036854775807 - 1 + d) / 10 { return fallback }
+			acc = acc * 10 - d
+		} else {
+			if acc > (9223372036854775807 - d) / 10 { return fallback }
+			acc = acc * 10 + d
+		}
+		i += 1
+	}
+	acc
+}
+
+fun FieldRowExtractor(linType: String, colLit: String) -> ?String {
+	match linType {
+		"I64" => .Some("try row.GetInt(" + colLit + ")")
+		"I32" => .Some("(try row.GetInt(" + colLit + ")) as I32")
+		"String" => .Some("try row.GetStr(" + colLit + ")")
+		"Bool" => .Some("try row.GetBool(" + colLit + ")")
+		"F64" => .Some("try row.GetFloat(" + colLit + ")")
+		"List[U8]" => .Some("try row.GetBytes(" + colLit + ")")
+		_ => .None
+	}
+}
+
+fun FieldSqlParamExpr(linType: String, expr: String) -> ?String {
+	match linType {
+		"I64" => .Some("sql_builder.SqlParam.Int(" + expr + ")")
+		"I32" => .Some("sql_builder.SqlParam.Int(" + expr + " as I64)")
+		"String" => .Some("sql_builder.SqlParam.Text(" + expr + ")")
+		"Bool" => .Some("sql_builder.SqlParam.Bool(" + expr + ")")
+		"F64" => .Some("sql_builder.SqlParam.Float(" + expr + ")")
+		"List[U8]" => .Some("sql_builder.SqlParam.Bytes(" + expr + ")")
+		_ => .None
+	}
+}
+
+fun DialectExpr(dialect: db.DbDialect) -> String {
+	match dialect {
+		.Postgres => "db.DbDialect.Postgres"
+		.Mysql => "db.DbDialect.Mysql"
+		.Sqlite => "db.DbDialect.Sqlite"
+	}
+}
+
+struct ParsedEntityMeta {
+	fields: List[EntityFieldMeta]
+	idIdx: I64
+	softDelIdx: I64
+	versionIdx: I64
+}
+
+fun ParseEntityFields(st: gen.StructInfo, var out: gen.GenOutput) -> ?ParsedEntityMeta {
+	let fields = List[EntityFieldMeta].WithCapacity(st.fields.Len())
+	var idIdx: I64 = -1
+	var softDelIdx: I64 = -1
+	var versionIdx: I64 = -1
+	var ok = true
+
+	var fi: I64 = 0
+	for fi < st.fields.Len() {
+		let fld = st.fields[fi]
+		let effType = if fld.resolvedType.Len() > 0 { fld.resolvedType } else { fld.typ }
+		var colName = gen_kit.ToSnakeCase(fld.name)
+		var isId = false
+		var autoInc = true
+		var insertable = true
+		var updatable = true
+		var isSoftDel = false
+		var delVal: I64 = 1
+		var actVal: I64 = 0
+		var isVer = false
+
+		if let .Some(idAttr) = fld.GetAttr("Id") {
+			isId = true
+			if idIdx >= 0 {
+				out.Error(st.file, fld.line, "orm: entity '" + st.name + "' declares multiple @Id fields")
+				ok = false
+			} else {
+				idIdx = fi
+			}
+			if let .Some(cn) = idAttr.Arg("column", 0) {
+				let cleaned = StripAttrQuotes(cn)
+				if cleaned.Len() > 0 {
+					colName = cleaned
+				}
+			}
+			if let .Some(ai) = idAttr.Arg("autoIncrement", 1) {
+				autoInc = ParseAttrBool(ai, true)
+			}
+		}
+
+		if let .Some(colAttr) = fld.GetAttr("Column") {
+			if let .Some(cn) = colAttr.Arg("name", 0) {
+				let cleaned = StripAttrQuotes(cn)
+				if cleaned.Len() > 0 {
+					colName = cleaned
+				}
+			}
+			if let .Some(ins) = colAttr.Arg("insertable", 1) {
+				insertable = ParseAttrBool(ins, true)
+			}
+			if let .Some(upd) = colAttr.Arg("updatable", 2) {
+				updatable = ParseAttrBool(upd, true)
+			}
+		}
+
+		if let .Some(sdAttr) = fld.GetAttr("SoftDelete") {
+			isSoftDel = true
+			if softDelIdx >= 0 {
+				out.Error(st.file, fld.line, "orm: entity '" + st.name + "' declares multiple @SoftDelete fields")
+				ok = false
+			} else {
+				softDelIdx = fi
+			}
+			if let .Some(cn) = sdAttr.Arg("column", 0) {
+				let cleaned = StripAttrQuotes(cn)
+				if cleaned.Len() > 0 {
+					colName = cleaned
+				}
+			}
+			if let .Some(dv) = sdAttr.Arg("deletedValue", 1) {
+				delVal = ParseAttrI64(dv, 1)
+			}
+			if let .Some(av) = sdAttr.Arg("activeValue", 2) {
+				actVal = ParseAttrI64(av, 0)
+			}
+		}
+
+		if let .Some(vAttr) = fld.GetAttr("Version") {
+			isVer = true
+			if versionIdx >= 0 {
+				out.Error(st.file, fld.line, "orm: entity '" + st.name + "' declares multiple @Version fields")
+				ok = false
+			} else {
+				versionIdx = fi
+			}
+			if let .Some(cn) = vAttr.Arg("column", 0) {
+				let cleaned = StripAttrQuotes(cn)
+				if cleaned.Len() > 0 {
+					colName = cleaned
+				}
+			}
+			if effType != "I64" && effType != "I32" {
+				out.Error(st.file, fld.line, "orm: @Version field '" + fld.name + "' must have type I64 or I32")
+				ok = false
+			}
+		}
+
+		if let .Err(e) = CheckIdent(colName) {
+			out.Error(st.file, fld.line, "orm: invalid column name for field '" + fld.name + "': " + e.message)
+			ok = false
+		}
+		if let .None = FieldRowExtractor(effType, "\"\"") {
+			out.Error(st.file, fld.line, "orm: unsupported field type '" + effType + "' on '" + st.name + "." + fld.name + "'")
+			ok = false
+		}
+
+		fields.Push(EntityFieldMeta{
+			fieldName: fld.name
+			columnName: colName
+			linType: effType
+			isId: isId
+			autoIncrement: autoInc
+			insertable: insertable
+			updatable: updatable
+			isSoftDelete: isSoftDel
+			deletedValue: delVal
+			activeValue: actVal
+			isVersion: isVer
+			line: fld.line
+		})
+		fi += 1
+	}
+
+	if !ok { return .None }
+	.Some(ParsedEntityMeta{
+		fields: fields
+		idIdx: idIdx
+		softDelIdx: softDelIdx
+		versionIdx: versionIdx
+	})
+}
+
+fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFieldMeta], idIdx: I64, softDelIdx: I64, versionIdx: I64, dialect: db.DbDialect) -> String {
+	let entityName = gen_kit.SanitizeLinIdent(st.name, "Entity")
+	let constPrefix = gen_kit.ToUpperSnakeCase(st.name)
+	let tableLit = gen_kit.QuoteLinString(tableName)
+	let dialectLit = DialectExpr(dialect)
+	var w = gen_kit.CodeWriter.WithCapacity(2048)
+
+	w.Line("//! Generated by lin-community/orm for @" + "Table(" + tableLit + ") entity " + entityName + ".")
+	w.Line("//! Do not edit manually; regenerate via std.gen.")
+	w.Blank()
+	w.Line("import db")
+	w.Line("import sql_builder")
+	w.Line("import orm")
+	w.Blank()
+	w.Line("pub const " + constPrefix + "_TABLE: String = " + tableLit)
+
+	var fi: I64 = 0
+	for fi < fields.Len() {
+		let f = fields[fi]
+		let colConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(f.fieldName)
+		w.Line("pub const " + colConst + ": String = " + gen_kit.QuoteLinString(f.columnName))
+		fi += 1
+	}
+	w.Blank()
+
+	// Columns helper
+	w.Line("pub fun " + entityName + "Columns() -> List[String] {")
+	w.Indent()
+	let colsSb = StringBuilder.WithCapacity(128)
+	colsSb.Append("[")
+	fi = 0
+	for fi < fields.Len() {
+		if fi > 0 {
+			colsSb.Append(", ")
+		}
+		colsSb.Append(constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(fields[fi].fieldName))
+		fi += 1
+	}
+	colsSb.Append("]")
+	w.Line(colsSb.Build())
+	w.Dedent()
+	w.Line("}")
+	w.Blank()
+
+	// FromRow
+	w.Line("pub fun " + entityName + "FromRow(row: db.Row) -> " + entityName + " ! db.DbError {")
+	w.Indent()
+	w.Line(".Ok(" + entityName + "{")
+	w.Indent()
+	fi = 0
+	for fi < fields.Len() {
+		let f = fields[fi]
+		let colConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(f.fieldName)
+		let ext = match FieldRowExtractor(f.linType, colConst) {
+			.Some(e) => e
+			.None => "try row.GetStr(" + colConst + ")"
+		}
+		w.Line(f.fieldName + ": " + ext)
+		fi += 1
+	}
+	w.Dedent()
+	w.Line("})")
+	w.Dedent()
+	w.Line("}")
+	w.Blank()
+
+	// Insert
+	w.Line("pub fun " + entityName + "Insert(entity: " + entityName + ") -> sql_builder.BuiltSql ! orm.OrmError {")
+	w.Indent()
+	let insCols = StringBuilder.WithCapacity(128)
+	let insVals = StringBuilder.WithCapacity(128)
+	insCols.Append("[")
+	insVals.Append("[")
+	var insCount: I64 = 0
+	fi = 0
+	for fi < fields.Len() {
+		let f = fields[fi]
+		let skip = f.isId && f.autoIncrement || !f.insertable
+		if !skip {
+			if insCount > 0 {
+				insCols.Append(", ")
+				insVals.Append(", ")
+			}
+			insCols.Append(constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(f.fieldName))
+			let paramExpr = match FieldSqlParamExpr(f.linType, "entity." + f.fieldName) {
+				.Some(e) => e
+				.None => "sql_builder.SqlParam.Null"
+			}
+			insVals.Append(paramExpr)
+			insCount += 1
+		}
+		fi += 1
+	}
+	insCols.Append("]")
+	insVals.Append("]")
+	w.Line("let b = sql_builder.InsertBuilder.New().Into(" + constPrefix + "_TABLE).Columns(" + insCols.Build() + ").Value(" + insVals.Build() + ")")
+	w.Line("match b.Build(" + dialectLit + ".ToSqlBuilder()) {")
+	w.Indent()
+	w.Line(".Ok(built) => .Ok(built)")
+	w.Line(".Err(e) => .Err(orm.OrmError.FromSqlBuilder(e))")
+	w.Dedent()
+	w.Line("}")
+	w.Dedent()
+	w.Line("}")
+	w.Blank()
+
+	// SelectPage
+	w.Line("pub fun " + entityName + "SelectPage(req: orm.PageRequest, allowedOrder: Slice[String]) -> sql_builder.BuiltSql ! orm.OrmError {")
+	w.Indent()
+	w.Line("var w = orm.QueryWrapper.New(" + constPrefix + "_TABLE).Select(" + entityName + "Columns())")
+	if softDelIdx >= 0 {
+		let sd = fields[softDelIdx]
+		let sdConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(sd.fieldName)
+		w.Line("w = w.WithSoftDelete(" + sdConst + ", " + sd.activeValue.ToString() + ")")
+	}
+	w.Line("w.OrderByPageAllowed(req, allowedOrder).BuildSelect(" + dialectLit + ")")
+	w.Dedent()
+	w.Line("}")
+
+	// ID-based CRUD methods
+	if idIdx >= 0 {
+		let idF = fields[idIdx]
+		let idColConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(idF.fieldName)
+		let idParam = match FieldSqlParamExpr(idF.linType, "id") {
+			.Some(e) => e
+			.None => "sql_builder.SqlParam.Null"
+		}
+		let idEntityParam = match FieldSqlParamExpr(idF.linType, "entity." + idF.fieldName) {
+			.Some(e) => e
+			.None => "sql_builder.SqlParam.Null"
+		}
+
+		// SelectById
+		w.Blank()
+		w.Line("pub fun " + entityName + "SelectById(id: " + idF.linType + ") -> sql_builder.BuiltSql ! orm.OrmError {")
+		w.Indent()
+		w.Line("var w = orm.QueryWrapper.New(" + constPrefix + "_TABLE).Select(" + entityName + "Columns())")
+		if softDelIdx >= 0 {
+			let sd = fields[softDelIdx]
+			let sdConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(sd.fieldName)
+			w.Line("w = w.WithSoftDelete(" + sdConst + ", " + sd.activeValue.ToString() + ")")
+		}
+		w.Line("w.Eq(" + idColConst + ", " + idParam + ").BuildSelect(" + dialectLit + ")")
+		w.Dedent()
+		w.Line("}")
+
+		// UpdateById
+		w.Blank()
+		w.Line("pub fun " + entityName + "UpdateById(entity: " + entityName + ") -> sql_builder.BuiltSql ! orm.OrmError {")
+		w.Indent()
+		w.Line("var w = orm.QueryWrapper.New(" + constPrefix + "_TABLE)")
+		fi = 0
+		for fi < fields.Len() {
+			let f = fields[fi]
+			if !f.isId && f.updatable && !f.isSoftDelete {
+				let colConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(f.fieldName)
+				if f.isVersion {
+					let nextExpr = if f.linType == "I32" { "(entity." + f.fieldName + " as I64) + 1" } else { "entity." + f.fieldName + " + 1" }
+					w.Line("w = w.SetInt(" + colConst + ", " + nextExpr + ")")
+				} else {
+					let pExpr = match FieldSqlParamExpr(f.linType, "entity." + f.fieldName) {
+						.Some(e) => e
+						.None => "sql_builder.SqlParam.Null"
+					}
+					w.Line("w = w.Set(" + colConst + ", " + pExpr + ")")
+				}
+			}
+			fi += 1
+		}
+		if softDelIdx >= 0 {
+			let sd = fields[softDelIdx]
+			let sdConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(sd.fieldName)
+			w.Line("w = w.WithSoftDelete(" + sdConst + ", " + sd.activeValue.ToString() + ")")
+		}
+		w.Line("w = w.Eq(" + idColConst + ", " + idEntityParam + ")")
+		if versionIdx >= 0 {
+			let vf = fields[versionIdx]
+			let vConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(vf.fieldName)
+			let vExpr = if vf.linType == "I32" { "entity." + vf.fieldName + " as I64" } else { "entity." + vf.fieldName }
+			w.Line("w = w.EqInt(" + vConst + ", " + vExpr + ")")
+		}
+		w.Line("w.BuildUpdate(" + dialectLit + ")")
+		w.Dedent()
+		w.Line("}")
+
+		// ExecUpdateById (enforces OptimisticLockConflict when @Version is present)
+		w.Blank()
+		w.Line("pub fun " + entityName + "ExecUpdateById(database: db.Database, entity: " + entityName + ") -> Unit ! orm.OrmError {")
+		w.Indent()
+		w.Line("let built = try " + entityName + "UpdateById(entity)")
+		w.Line("let res = match database.ExecBuilt(built) {")
+		w.Indent()
+		w.Line(".Ok(r) => r")
+		w.Line(".Err(e) => return .Err(orm.OrmError.FromDb(e))")
+		w.Dedent()
+		w.Line("}")
+		if versionIdx >= 0 {
+			w.Line("try orm.CheckOptimisticLock(res, " + gen_kit.QuoteLinString(entityName) + ")")
+		}
+		w.Line(".Ok(.())")
+		w.Dedent()
+		w.Line("}")
+
+		// DeleteById (soft delete when @SoftDelete is present, hard delete otherwise)
+		w.Blank()
+		w.Line("pub fun " + entityName + "DeleteById(id: " + idF.linType + ") -> sql_builder.BuiltSql ! orm.OrmError {")
+		w.Indent()
+		w.Line("let w = orm.QueryWrapper.New(" + constPrefix + "_TABLE).Eq(" + idColConst + ", " + idParam + ")")
+		if softDelIdx >= 0 {
+			let sd = fields[softDelIdx]
+			let sdConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(sd.fieldName)
+			w.Line("w.BuildSoftDelete(" + dialectLit + ", " + sdConst + ", " + sd.deletedValue.ToString() + ")")
+		} else {
+			w.Line("w.BuildDelete(" + dialectLit + ")")
+		}
+		w.Dedent()
+		w.Line("}")
+	}
+
+	w.Build()
+}
+
+/// Generates MyBatis-Plus style ORM helper files from a `std.gen.Snapshot`.
+///
+/// Inspects every struct annotated with `@Table`, validates table/column names and
+/// `@Id` / `@SoftDelete` / `@Version` constraints, and emits one deterministic `.lin`
+/// file per valid entity into the returned `gen.GenOutput`.
+pub fun GenerateOrmFromSnapshot(snap: gen.Snapshot, dialect: db.DbDialect) -> gen.GenOutput {
+	var out = gen.GenOutput.New()
+	var emitted: I64 = 0
+	let limits = OrmLimits.Default()
+	var si: I64 = 0
+	for si < snap.structs.Len() {
+		let st = snap.structs[si]
+		if let .Some(tableAttr) = st.GetAttr("Table") {
+			if emitted >= limits.maxEntities {
+				out.Error(st.file, st.line, "orm: entity count exceeds maxEntities (" + limits.maxEntities.ToString() + ")")
+				break
+			}
+			var tableName = gen_kit.ToSnakeCase(st.name)
+			if let .Some(tn) = tableAttr.Arg("name", 0) {
+				let cleaned = StripAttrQuotes(tn)
+				if cleaned.Len() > 0 {
+					tableName = cleaned
+				}
+			}
+			if let .Err(e) = CheckIdent(tableName) {
+				out.Error(st.file, st.line, "orm: invalid @Table name '" + tableName + "': " + e.message)
+				si += 1
+				continue
+			}
+			if st.fields.Len() == 0 {
+				out.Error(st.file, st.line, "orm: @Table entity '" + st.name + "' must declare at least one field")
+				si += 1
+				continue
+			}
+			if let .Some(meta) = ParseEntityFields(st, var out) {
+				let fileName = gen_kit.ToSnakeCase(st.name) + "_orm.lin"
+				let code = EmitEntityFile(st, tableName, meta.fields, meta.idIdx, meta.softDelIdx, meta.versionIdx, dialect)
+				out.AddFile(fileName, code)
+				emitted += 1
+			}
+		}
+		si += 1
+	}
+	out
+}

@@ -1,0 +1,87 @@
+//! Performance benchmarks for `lin-community/orm` (Layer 4).
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+import db
+import sql_builder
+
+fun MakeBenchSql100() -> String {
+	let sb = StringBuilder.WithCapacity(100 * 96)
+	var i: I64 = 0
+	for i < 100 {
+		sb.Append("-- name: QueryItem")
+		sb.AppendI64(i)
+		sb.Append(" :many\nSELECT id, name, score FROM items WHERE tenant_id = :tenant_id AND score >= :min_score;\n\n")
+		i += 1
+	}
+	sb.Build()
+}
+
+@Bench
+fun BenchParseSqlTemplate100(b: ^testing.Bench) {
+	let src = MakeBenchSql100()
+	b.Iter(() => {
+		match ParseSqlQueries(src) {
+			.Ok(qs) => b.Keep(qs.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchCompileSqlQueryPostgres(b: ^testing.Bench) {
+	let template = "SELECT id, name, email FROM sys_user WHERE tenant_id = :tenant_id AND status = :status AND id = :id AND 'literal :skip' <> :note -- :ignored\n"
+	let q = ParsedSqlQuery{
+		name: "FindUser"
+		kind: .One
+		sqlTemplate: template
+		paramNames: ["tenant_id", "status", "id", "note"]
+	}
+	let bound = Map[String, db.DbValue].New()
+	bound.Set("tenant_id", db.DbValue.Int(1001))
+	bound.Set("status", db.DbValue.Text("active"))
+	bound.Set("id", db.DbValue.Int(42))
+	bound.Set("note", db.DbValue.Text("ok"))
+	b.Iter(() => {
+		match CompileSqlQuery(q, .Postgres, bound) {
+			.Ok(built) => b.Keep(built.sql.Len() + built.params.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchQueryWrapperSelect(b: ^testing.Bench) {
+	let allowed: List[String] = ["id", "created_at", "score"]
+	b.Iter(() => {
+		let w = QueryWrapper.New("sys_user").Select(["id", "user_name", "email"]).WithSoftDelete("del_flag", 0).EqInt("tenant_id", 42).Gt("score", sql_builder.SqlParam.Int(80)).Like("user_name", "lin%").OrderByAllowed("created_at", true, allowed.AsSlice())
+		match w.BuildSelect(.Postgres) {
+			.Ok(built) => b.Keep(built.sql.Len() + built.params.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	})
+}
+
+@Bench
+fun BenchPageBuild100(b: ^testing.Bench) {
+	let allowed: List[String] = ["id", "created_at"]
+	b.Iter(() => {
+		var acc: I64 = 0
+		var i: I64 = 0
+		for i < 100 {
+			let req = PageRequest.New(i % 10 + 1, 20)
+			let w = QueryWrapper.New("orders").Select(["id", "total"]).EqInt("tenant_id", i % 5).OrderByAllowed("id", false, allowed.AsSlice()).Page(req)
+			match w.BuildSelect(.Postgres) {
+				.Ok(built) => {
+					acc += built.sql.Len()
+				}
+				.Err(_) => {
+					acc -= 1
+				}
+			}
+			i += 1
+		}
+		b.Keep(acc)
+	})
+}

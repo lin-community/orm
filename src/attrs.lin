@@ -1,0 +1,41 @@
+//! Compile-time custom attributes for MyBatis-Plus style zero-reflection entity mapping.
+
+/// Marks a struct as an ORM entity mapped to a database table.
+///
+/// Defaults to the `snake_case` struct name when `name` is omitted.
+@Attribute(targets: [.Struct])
+pub struct Table {
+	pub name: String = ""
+}
+
+/// Marks a struct field as the primary key column of an entity.
+@Attribute(targets: [.Field])
+pub struct Id {
+	pub column: String = ""
+	pub autoIncrement: Bool = true
+}
+
+/// Configures the database column name and write flags for an entity field.
+@Attribute(targets: [.Field])
+pub struct Column {
+	pub name: String = ""
+	pub insertable: Bool = true
+	pub updatable: Bool = true
+}
+
+/// Marks a struct field as the soft-delete flag column (`deletedValue` on delete, `activeValue` on read).
+@Attribute(targets: [.Field])
+pub struct SoftDelete {
+	pub column: String = ""
+	pub deletedValue: I64 = 1
+	pub activeValue: I64 = 0
+}
+
+/// Marks an integer struct field as the optimistic-locking version column.
+///
+/// Generated `UpdateById` statements append `AND <col> = <current>` and set `<col> = <current> + 1`;
+/// execution helpers return `OrmErrorKind.OptimisticLockConflict` when `rowsAffected == 0`.
+@Attribute(targets: [.Field])
+pub struct Version {
+	pub column: String = ""
+}

@@ -1,0 +1,122 @@
+//! Pagination request and generic page result types with hard `maxPageSize` bounds.
+
+/// Request parameters for paginated SQL queries.
+pub struct PageRequest {
+	pub pageNum: I64 = 1
+	pub pageSize: I64 = 10
+	pub orderBy: String = ""
+	pub desc: Bool = false
+}
+
+def PageRequest {
+	/// Constructs a `PageRequest` for 1-based `pageNum` and `pageSize`.
+	pub fun New(pageNum: I64, pageSize: I64) -> PageRequest {
+		PageRequest{ pageNum: pageNum; pageSize: pageSize }
+	}
+
+	/// Returns a copy with `orderBy` and `desc` set (must still be allowlist-validated on build).
+	pub fun WithOrder(self, orderBy: String, desc: Bool) -> PageRequest {
+		var r = self
+		r.orderBy = orderBy
+		r.desc = desc
+		r
+	}
+
+	/// Validates and normalizes `pageNum`/`pageSize` against `limits.maxPageSize`.
+	///
+	/// Rejects `pageSize > limits.maxPageSize` with `.LimitExceeded`. Values `< 1` clamp to
+	/// `pageNum = 1` and `pageSize = 10`.
+	pub fun Normalize(self, limits: OrmLimits) -> PageRequest ! OrmError {
+		try limits.Validate()
+		var pNum = self.pageNum
+		var pSize = self.pageSize
+		if pNum < 1 {
+			pNum = 1
+		}
+		if pSize < 1 {
+			pSize = 10
+		}
+		if pSize > limits.maxPageSize {
+			return .Err(OrmError.LimitExceeded("pageSize " + pSize.ToString() + " exceeds maxPageSize (" + limits.maxPageSize.ToString() + ")"))
+		}
+		let maxSafePage = 9223372036854775807 / pSize
+		if pNum - 1 > maxSafePage {
+			return .Err(OrmError.LimitExceeded("pageNum offset overflows I64"))
+		}
+		.Ok(PageRequest{
+			pageNum: pNum
+			pageSize: pSize
+			orderBy: self.orderBy
+			desc: self.desc
+		})
+	}
+
+	/// Returns the zero-based SQL `OFFSET` corresponding to `pageNum` and `pageSize`.
+	pub fun Offset(self) -> I64 {
+		let pNum = if self.pageNum < 1 { 1 } else { self.pageNum }
+		let pSize = if self.pageSize < 1 { 10 } else { self.pageSize }
+		let maxSafe = 9223372036854775807 / pSize
+		if pNum - 1 > maxSafe { return 9223372036854775807 }
+		(pNum - 1) * pSize
+	}
+
+	/// Returns the SQL `LIMIT` corresponding to `pageSize`.
+	pub fun Limit(self) -> I64 {
+		if self.pageSize < 1 {
+			10
+		} else {
+			self.pageSize
+		}
+	}
+}
+
+/// Paginated query result envelope carrying rows and total count.
+pub struct PageResult[T] {
+	pub rows: List[T]
+	pub total: I64
+	pub pageNum: I64
+	pub pageSize: I64
+}
+
+def[T] PageResult[T] {
+	/// Constructs a `PageResult[T]`.
+	pub fun New(rows: List[T], total: I64, pageNum: I64, pageSize: I64) -> PageResult[T] {
+		PageResult[T]{
+			rows: rows
+			total: total
+			pageNum: pageNum
+			pageSize: pageSize
+		}
+	}
+
+	/// Constructs an empty `PageResult[T]` for the given page request values.
+	pub fun Empty(pageNum: I64, pageSize: I64) -> PageResult[T] {
+		PageResult[T]{
+			rows: []
+			total: 0
+			pageNum: pageNum
+			pageSize: pageSize
+		}
+	}
+
+	/// Computes the total number of pages using ceiling division.
+	pub fun TotalPages(self) -> I64 {
+		if self.total <= 0 || self.pageSize <= 0 { return 0 }
+		(self.total + self.pageSize - 1) / self.pageSize
+	}
+
+	/// Returns `true` when another page exists after `self.pageNum`.
+	pub fun HasNext(self) -> Bool {
+		self.pageNum < self.TotalPages()
+	}
+
+	/// Returns `true` when a previous page exists before `self.pageNum`.
+	pub fun HasPrev(self) -> Bool {
+		self.pageNum > 1 && self.TotalPages() > 0
+	}
+
+	/// Returns `true` when this page contains no rows.
+	pub fun IsEmpty(self) -> Bool {
+		self.rows.Len() == 0
+	}
+}
