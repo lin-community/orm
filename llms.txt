@@ -1,0 +1,99 @@
+# orm 0.1.0 — AI Quick Reference (llms.txt)
+
+> Pure-Lin compile-time zero-reflection ORM combining MyBatis-Plus entity codegen, `sqlc`-style SQL-First templates, `QueryWrapper`, pagination, soft-delete, and optimistic locking.
+
+- Package: `lin-community/orm` `0.1.0` (`lin >=0.20.0`, validated on `0.20.2`); `entry = "src"`; pure Lin (zero FFI/reflection).
+- `lin.toml` dependency:
+  ```toml
+  [dependencies]
+  "lin-community/orm" = ">=0.1.0"
+  "lin-community/db" = ">=0.1.0"
+  sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.0" }
+  ```
+- Deps: `db`, `sql_builder`, `gen_kit` (`lin-community/gen-kit`).
+- Gate: `src/codegen.lin` (`GenerateOrmFromSnapshot`) is `@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)`.
+
+## Entity Attributes (`src/attrs.lin`)
+- `@Table(name: String = "")` (target: `.Struct`)
+- `@Id(column: String = ""; autoIncrement: Bool = true)` (target: `.Field`; max 1/struct)
+- `@Column(name: String = ""; insertable: Bool = true; updatable: Bool = true)` (target: `.Field`)
+- `@SoftDelete(column: String = ""; deletedValue: I64 = 1; activeValue: I64 = 0)` (target: `.Field`; max 1/struct)
+- `@Version(column: String = "")` (target: `.Field`; max 1/struct; must be `I64` or `I32`)
+
+## Errors, Limits & Pagination
+- `enum OrmErrorKind { InvalidAnnotation InvalidSqlTemplate UnsafeQuery OptimisticLockConflict NotFound Db LimitExceeded }`
+- `struct OrmError { pub kind: OrmErrorKind; pub message: String }` — `.New`, `.InvalidAnnotation`, `.InvalidSqlTemplate`, `.UnsafeQuery`, `.OptimisticLockConflict`, `.NotFound`, `.Db`, `.LimitExceeded`, `.FromDb(err)`, `.FromSqlBuilder(err)`.
+- `struct OrmLimits { maxSqlFileBytes: 1048576; maxQueries: 1024; maxParams: 4096; maxPageSize: 1000; maxConditions: 256; maxColumns: 256; maxEntities: 512 }` — `.Default()`, `.Validate()`.
+- `CheckIdent(name)` (`[A-Za-z_][A-Za-z0-9_]*`, max 1 dot, `<=128` B), `CheckSimpleIdent(name, label)` (no dots), `CheckOptimisticLock(res: db.ExecResult, entityName)` (`.OptimisticLockConflict` if `rowsAffected == 0`).
+- `struct PageRequest { pageNum: I64 = 1; pageSize: I64 = 10; orderBy: String = ""; desc: Bool = false }` — `.New(pageNum, pageSize)`, `.WithOrder(orderBy, desc)`, `.Normalize(limits) -> PageRequest ! OrmError`, `.Offset() -> I64`, `.Limit() -> I64`.
+- `struct PageResult[T] { rows: List[T]; total: I64; pageNum: I64; pageSize: I64 }` — `.New`, `.Empty`, `.TotalPages()`, `.HasNext()`, `.HasPrev()`, `.IsEmpty()`.
+
+## `QueryWrapper` (Immutable Builder)
+- `QueryWrapper.New(table: String)`, `.WithLimits(limits)`, `.Select(columns: List[String])` (allows `"*"`), `.WithSoftDelete(col: String, activeVal: I64)`.
+- Updates: `.Set(col, val)`, `.SetInt`, `.SetText`, `.SetBool`, `.SetNull`.
+- Predicates: `.Eq`, `.EqInt`, `.EqText`, `.Ne`, `.Gt`, `.Gte`, `.Lt`, `.Lte`, `.Like`, `.InInts(col, vals: List[I64])`, `.IsNull`, `.IsNotNull`.
+- Sort & page: `.OrderByAllowed(col, desc, allowed: Slice[String])`, `.Page(req: PageRequest)`, `.OrderByPageAllowed(req, allowed: Slice[String])`.
+- Builders: `.BuildSelect(dialect)`, `.BuildCount(dialect)`, `.BuildUpdate(dialect)`, `.BuildDelete(dialect)`, `.BuildSoftDelete(dialect, col, deletedVal: I64)` -> `sql_builder.BuiltSql ! OrmError`.
+
+## SQL-First (`sqlc`) Parser & Codegen
+- `enum SqlCmdKind { One Many Exec }`
+- `struct ParsedSqlQuery { pub name: String; pub kind: SqlCmdKind; pub sqlTemplate: String; pub paramNames: List[String] }`
+- `ParseSqlQueries(sqlFileText) -> List[ParsedSqlQuery] ! OrmError`, `ParseSqlQueriesWithLimits(text, limits)`.
+- `CompileSqlQuery(q, dialect: db.DbDialect, boundParams: Map[String, db.DbValue]) -> sql_builder.BuiltSql ! OrmError`, `CompileSqlQueryWithLimits(q, dialect, boundParams, limits)`.
+- `GenerateSqlcModule(queries: List[ParsedSqlQuery], moduleName: String) -> String ! OrmError` — emits `<UPPER_SNAKE>_SQL`, `<Pascal>Params`, `Build<Pascal>(dialect[, params])`, and `<Pascal>(database[, params])` (`.One` returns `.NotFound` if 0 rows).
+- Entity codegen (`HAS_FS && HAS_PROCESS`): `GenerateOrmFromSnapshot(snap: gen.Snapshot, dialect: db.DbDialect) -> gen.GenOutput` — emits `<entity>_orm.lin` (`<ENTITY>_TABLE`, `<ENTITY>_COL_*`, `Columns`, `FromRow`, `Insert`, `SelectPage`, plus `SelectById`/`UpdateById`/`ExecUpdateById`/`DeleteById` when `@Id` present; auto-increments `@Version` and calls `CheckOptimisticLock`).
+
+## Named `:param` & Safety Gotchas
+- **Named `:param` header**: `-- name: <FnName> :one|:many|:exec` (CRLF ok, duplicate names and empty bodies rejected).
+- **Scanner rules**: `:` + `[A-Za-z_][A-Za-z0-9_]*`. Skips `--` comments, nested `/* ... */`, `'...'` (`''`), `"..."` (`""`), `` `...` `` (`` `` ``), and PostgreSQL `::` casts. Unclosed comment/quote -> `.InvalidSqlTemplate`. **Does NOT handle backslash-escaped quotes (`\'`).**
+- **Dialect binding**: **Postgres** emits `$1, $2, ...` and **reuses** the index for repeated `:param` names (`maxParams` caps unique params); **MySQL/SQLite** emit `?` and repeat the bound value per occurrence (`maxParams` caps total occurrences). Missing param -> `.InvalidSqlTemplate`; extra unused entries ignored.
+- **Unsafe write guard**: `BuildUpdate` requires non-empty `sets` AND explicit `wheres`; `BuildDelete` requires explicit `wheres`. **`WithSoftDelete` alone does NOT satisfy the `WHERE` guard!**
+- **`OrderByAllowed` & `Page`**: `OrderByAllowed` defers its error to `BuildSelect`. Prefer `OrderByPageAllowed(req, allowed)` — `Page(req)` checks `ob.column == req.orderBy` without verifying `descending == req.desc`.
+- **Pagination overflow**: `Normalize` clamps `pageNum < 1 -> 1`, `pageSize < 1 -> 10`, rejects `pageSize > maxPageSize` and `(pageNum - 1) > I64::MAX / pageSize` with `.LimitExceeded`.
+- **Entity field types**: `codegen` supports `I64`, `I32`, `String`, `Bool`, `F64`, `List[U8]`. Calls `gen_kit.*` directly to avoid `#ISSUE-072`.
+
+## Quick Recipes
+
+### 1. Fluent `QueryWrapper` with Soft-Delete, Allowlist Sort & Pagination
+```lin
+import db
+import orm
+
+let allowed: List[String] = ["id", "created_at"]
+let built = try orm.QueryWrapper.New("sys_user")
+	.Select(["id", "user_name"])
+	.WithSoftDelete("del_flag", 0)
+	.EqInt("tenant_id", 42)
+	.Like("user_name", "ali%")
+	.OrderByPageAllowed(orm.PageRequest.New(1, 20).WithOrder("created_at", true), allowed.AsSlice())
+	.BuildSelect(db.DbDialect.Postgres)
+```
+
+### 2. SQL-First (`sqlc`) Named `:param` + Entity Attrs
+```lin
+import db
+import orm
+
+let sqlFile = """
+-- name: GetUserById :one
+SELECT id::bigint, user_name FROM sys_user WHERE id = :id AND owner_id = :id;
+"""
+let queries = try orm.ParseSqlQueries(sqlFile)
+let params = Map[String, db.DbValue].New()
+params.Set("id", db.DbValue.Int(7))
+let pg = try orm.CompileSqlQuery(queries[0], db.DbDialect.Postgres, params)
+// pg.sql == "SELECT id::bigint, user_name FROM sys_user WHERE id = $1 AND owner_id = $1;"
+let moduleSrc = try orm.GenerateSqlcModule(queries, "users_repo")
+
+@Table("sys_user")
+pub struct SysUser {
+	@Id
+	pub id: I64
+	@Column("user_name")
+	pub userName: String
+	@SoftDelete("del_flag")
+	pub delFlag: I64
+	@Version("version")
+	pub version: I64
+}
+```
