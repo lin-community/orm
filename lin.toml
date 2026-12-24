@@ -1,7 +1,7 @@
 [package]
 name = "orm"
-version = "0.1.0"
-lin = ">=0.20.0"
+version = "0.1.1"
+lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin compile-time zero-reflection ORM combining MyBatis-Plus entity codegen, sqlc SQL-First templates, QueryWrapper, pagination, soft-delete, and optimistic locking."
 description_zh = "纯 Lin 编译期零反射 ORM，融合 MyBatis-Plus 实体代码生成、sqlc SQL-First 模板、QueryWrapper、分页、软删除与乐观锁。"
