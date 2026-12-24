@@ -1,6 +1,6 @@
 [package]
 name = "orm"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin compile-time zero-reflection ORM combining MyBatis-Plus entity codegen, sqlc SQL-First templates, QueryWrapper, pagination, soft-delete, and optimistic locking."

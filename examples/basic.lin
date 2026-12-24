@@ -1,0 +1,8 @@
+import orm
+
+pub fun Main() -> I64 {
+	let q = orm.QueryWrapper.New("users").Select(["id", "name"]).EqInt("active", 1)
+	_ = q
+	Println("orm query wrapper ready")
+	0
+}
