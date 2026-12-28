@@ -62,7 +62,8 @@ pub fun GenerateSqlcModule(queries: List[ParsedSqlQuery], moduleName: String) ->
 
 		// Builder function
 		if hasParams {
-			w.Line("pub fun Build" + fnName + "(dialect: db.DbDialect, params: " + fnName + "Params) -> sql_builder.BuiltSql ! orm.OrmError {")
+			w.Line("pub fun Build" + fnName + "(dialect: db.DbDialect, params: " + fnName +
+				"Params) -> sql_builder.BuiltSql ! orm.OrmError {")
 		} else {
 			w.Line("pub fun Build" + fnName + "(dialect: db.DbDialect) -> sql_builder.BuiltSql ! orm.OrmError {")
 		}
@@ -97,8 +98,16 @@ pub fun GenerateSqlcModule(queries: List[ParsedSqlQuery], moduleName: String) ->
 		w.Blank()
 
 		// Execution wrapper
-		let execArgs = if hasParams { "(database: db.Database, params: " + fnName + "Params)" } else { "(database: db.Database)" }
-		let buildCall = if hasParams { "Build" + fnName + "(database.Dialect(), params)" } else { "Build" + fnName + "(database.Dialect())" }
+		let execArgs = if hasParams {
+			"(database: db.Database, params: " + fnName + "Params)"
+		} else {
+			"(database: db.Database)"
+		}
+		let buildCall = if hasParams {
+			"Build" + fnName + "(database.Dialect(), params)"
+		} else {
+			"Build" + fnName + "(database.Dialect())"
+		}
 		match q.kind {
 			.One => {
 				w.Line("pub fun " + fnName + execArgs + " -> db.Row ! orm.OrmError {")

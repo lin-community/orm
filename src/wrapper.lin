@@ -20,7 +20,9 @@ fun AppendWrapperOne[T](items: List[T], val: T) -> List[T] {
 fun IsAllowedColumn(col: String, allowed: Slice[String]) -> Bool {
 	var i: I64 = 0
 	for i < allowed.Len() {
-		if allowed[i] == col { return true }
+		if allowed[i] == col {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -431,7 +433,12 @@ def QueryWrapper {
 	/// Renders a parameterized soft-delete `UPDATE` statement setting `col = deletedVal`.
 	///
 	/// Strictly rejects calls without any `WHERE` predicate (`.UnsafeQuery`).
-	pub fun BuildSoftDelete(self, dialect: db.DbDialect, col: String, deletedVal: I64) -> sql_builder.BuiltSql ! OrmError {
+	pub fun BuildSoftDelete(
+		self,
+		dialect: db.DbDialect,
+		col: String,
+		deletedVal: I64,
+	) -> sql_builder.BuiltSql ! OrmError {
 		try CheckIdent(col)
 		self.SetInt(col, deletedVal).BuildUpdate(dialect)
 	}

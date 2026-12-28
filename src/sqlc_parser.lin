@@ -64,10 +64,14 @@ fun TrimByteEnd(bytes: Slice[U8], start: I64, end: I64) -> I64 {
 
 fun StartsWithBytes(bytes: Slice[U8], start: I64, end: I64, prefix: Slice[U8]) -> Bool {
 	let pLen = prefix.Len()
-	if end - start < pLen { return false }
+	if end - start < pLen {
+		return false
+	}
 	var i: I64 = 0
 	for i < pLen {
-		if bytes[start + i] != prefix[i] { return false }
+		if bytes[start + i] != prefix[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -84,9 +88,13 @@ struct ParsedHeader {
 fun TryParseHeaderLine(bytes: Slice[U8], lineStart: I64, lineEnd: I64) -> ?ParsedHeader ! OrmError {
 	let s = TrimByteStart(bytes, lineStart, lineEnd)
 	let e = TrimByteEnd(bytes, s, lineEnd)
-	if !StartsWithBytes(bytes, s, e, b"--") { return .Ok(.None) }
+	if !StartsWithBytes(bytes, s, e, b"--") {
+		return .Ok(.None)
+	}
 	var p = TrimByteStart(bytes, s + 2, e)
-	if !StartsWithBytes(bytes, p, e, b"name:") { return .Ok(.None) }
+	if !StartsWithBytes(bytes, p, e, b"name:") {
+		return .Ok(.None)
+	}
 	p = TrimByteStart(bytes, p + 5, e)
 	let nameStart = p
 	for p < e && !IsAsciiSpace(bytes[p]) {
@@ -251,7 +259,14 @@ fun ExtractTemplateParams(sqlTemplate: String, limits: OrmLimits) -> List[String
 	.Ok(params)
 }
 
-fun FinalizePendingQuery(name: String, kind: SqlCmdKind, bodyRaw: String, seenNames: Map[String, Bool], limits: OrmLimits, out: List[ParsedSqlQuery]) -> Unit ! OrmError {
+fun FinalizePendingQuery(
+	name: String,
+	kind: SqlCmdKind,
+	bodyRaw: String,
+	seenNames: Map[String, Bool],
+	limits: OrmLimits,
+	out: List[ParsedSqlQuery],
+) -> Unit ! OrmError {
 	let trimmed = bodyRaw.Trim()
 	if trimmed.Len() == 0 {
 		return .Err(OrmError.InvalidSqlTemplate("query '" + name + "' has empty SQL body"))
@@ -329,12 +344,21 @@ pub fun ParseSqlQueriesWithLimits(sqlFileText: String, limits: OrmLimits) -> Lis
 ///
 /// PostgreSQL emits `$1`, `$2`, ... (reusing indices for repeated `:param` names);
 /// MySQL and SQLite emit `?` (binding values in occurrence order).
-pub fun CompileSqlQuery(q: ParsedSqlQuery, dialect: db.DbDialect, boundParams: Map[String, db.DbValue]) -> sql_builder.BuiltSql ! OrmError {
+pub fun CompileSqlQuery(
+	q: ParsedSqlQuery,
+	dialect: db.DbDialect,
+	boundParams: Map[String, db.DbValue],
+) -> sql_builder.BuiltSql ! OrmError {
 	CompileSqlQueryWithLimits(q, dialect, boundParams, OrmLimits.Default())
 }
 
 /// Compiles `q` into dialect-specific parameterized SQL while enforcing `limits`.
-pub fun CompileSqlQueryWithLimits(q: ParsedSqlQuery, dialect: db.DbDialect, boundParams: Map[String, db.DbValue], limits: OrmLimits) -> sql_builder.BuiltSql ! OrmError {
+pub fun CompileSqlQueryWithLimits(
+	q: ParsedSqlQuery,
+	dialect: db.DbDialect,
+	boundParams: Map[String, db.DbValue],
+	limits: OrmLimits,
+) -> sql_builder.BuiltSql ! OrmError {
 	try limits.Validate()
 	let bytes = q.sqlTemplate.Bytes()
 	let n = bytes.Len()

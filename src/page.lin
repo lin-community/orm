@@ -56,17 +56,15 @@ def PageRequest {
 		let pNum = if self.pageNum < 1 { 1 } else { self.pageNum }
 		let pSize = if self.pageSize < 1 { 10 } else { self.pageSize }
 		let maxSafe = 9223372036854775807 / pSize
-		if pNum - 1 > maxSafe { return 9223372036854775807 }
+		if pNum - 1 > maxSafe {
+			return 9223372036854775807
+		}
 		(pNum - 1) * pSize
 	}
 
 	/// Returns the SQL `LIMIT` corresponding to `pageSize`.
 	pub fun Limit(self) -> I64 {
-		if self.pageSize < 1 {
-			10
-		} else {
-			self.pageSize
-		}
+		if self.pageSize < 1 { 10 } else { self.pageSize }
 	}
 }
 
@@ -101,7 +99,9 @@ def[T] PageResult[T] {
 
 	/// Computes the total number of pages using ceiling division.
 	pub fun TotalPages(self) -> I64 {
-		if self.total <= 0 || self.pageSize <= 0 { return 0 }
+		if self.total <= 0 || self.pageSize <= 0 {
+			return 0
+		}
 		(self.total + self.pageSize - 1) / self.pageSize
 	}
 

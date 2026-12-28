@@ -35,8 +35,12 @@ fun StripAttrQuotes(raw: String) -> String {
 
 fun ParseAttrBool(raw: String, fallback: Bool) -> Bool {
 	let t = raw.Trim()
-	if t == "true" { return true }
-	if t == "false" { return false }
+	if t == "true" {
+		return true
+	}
+	if t == "false" {
+		return false
+	}
 	fallback
 }
 
@@ -44,7 +48,9 @@ fun ParseAttrI64(raw: String, fallback: I64) -> I64 {
 	let t = raw.Trim()
 	let bytes = t.Bytes()
 	let n = bytes.Len()
-	if n == 0 { return fallback }
+	if n == 0 {
+		return fallback
+	}
 	var i: I64 = 0
 	var neg = false
 	if bytes[0] == b'-' {
@@ -53,17 +59,25 @@ fun ParseAttrI64(raw: String, fallback: I64) -> I64 {
 	} else if bytes[0] == b'+' {
 		i = 1
 	}
-	if i >= n { return fallback }
+	if i >= n {
+		return fallback
+	}
 	var acc: I64 = 0
 	for i < n {
 		let b = bytes[i]
-		if b < b'0' || b > b'9' { return fallback }
+		if b < b'0' || b > b'9' {
+			return fallback
+		}
 		let d = (b - b'0') as I64
 		if neg {
-			if acc < (-9223372036854775807 - 1 + d) / 10 { return fallback }
+			if acc < (-9223372036854775807 - 1 + d) / 10 {
+				return fallback
+			}
 			acc = acc * 10 - d
 		} else {
-			if acc > (9223372036854775807 - d) / 10 { return fallback }
+			if acc > (9223372036854775807 - d) / 10 {
+				return fallback
+			}
 			acc = acc * 10 + d
 		}
 		i += 1
@@ -110,7 +124,7 @@ struct ParsedEntityMeta {
 	versionIdx: I64
 }
 
-fun ParseEntityFields(st: gen.StructInfo, var out: gen.GenOutput) -> ?ParsedEntityMeta {
+fun ParseEntityFields(st: gen.StructInfo, var out: gen.Output) -> ?ParsedEntityMeta {
 	let fields = List[EntityFieldMeta].WithCapacity(st.fields.Len())
 	var idIdx: I64 = -1
 	var softDelIdx: I64 = -1
@@ -120,7 +134,11 @@ fun ParseEntityFields(st: gen.StructInfo, var out: gen.GenOutput) -> ?ParsedEnti
 	var fi: I64 = 0
 	for fi < st.fields.Len() {
 		let fld = st.fields[fi]
-		let effType = if fld.resolvedType.Len() > 0 { fld.resolvedType } else { fld.typ }
+		let effType = if fld.resolvedType.Len() > 0 {
+			fld.resolvedType
+		} else {
+			fld.typ
+		}
 		var colName = gen_kit.ToSnakeCase(fld.name)
 		var isId = false
 		var autoInc = true
@@ -212,7 +230,11 @@ fun ParseEntityFields(st: gen.StructInfo, var out: gen.GenOutput) -> ?ParsedEnti
 			ok = false
 		}
 		if let .None = FieldRowExtractor(effType, "\"\"") {
-			out.Error(st.file, fld.line, "orm: unsupported field type '" + effType + "' on '" + st.name + "." + fld.name + "'")
+			out.Error(
+				st.file,
+				fld.line,
+				"orm: unsupported field type '" + effType + "' on '" + st.name + "." + fld.name + "'",
+			)
 			ok = false
 		}
 
@@ -233,7 +255,9 @@ fun ParseEntityFields(st: gen.StructInfo, var out: gen.GenOutput) -> ?ParsedEnti
 		fi += 1
 	}
 
-	if !ok { return .None }
+	if !ok {
+		return .None
+	}
 	.Some(ParsedEntityMeta{
 		fields: fields
 		idIdx: idIdx
@@ -242,7 +266,15 @@ fun ParseEntityFields(st: gen.StructInfo, var out: gen.GenOutput) -> ?ParsedEnti
 	})
 }
 
-fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFieldMeta], idIdx: I64, softDelIdx: I64, versionIdx: I64, dialect: db.DbDialect) -> String {
+fun EmitEntityFile(
+	st: gen.StructInfo,
+	tableName: String,
+	fields: List[EntityFieldMeta],
+	idIdx: I64,
+	softDelIdx: I64,
+	versionIdx: I64,
+	dialect: db.DbDialect,
+) -> String {
 	let entityName = gen_kit.SanitizeLinIdent(st.name, "Entity")
 	let constPrefix = gen_kit.ToUpperSnakeCase(st.name)
 	let tableLit = gen_kit.QuoteLinString(tableName)
@@ -319,7 +351,7 @@ fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFie
 	fi = 0
 	for fi < fields.Len() {
 		let f = fields[fi]
-		let skip = f.isId && f.autoIncrement || !f.insertable
+		let skip = (f.isId && f.autoIncrement) || !f.insertable
 		if !skip {
 			if insCount > 0 {
 				insCols.Append(", ")
@@ -337,7 +369,8 @@ fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFie
 	}
 	insCols.Append("]")
 	insVals.Append("]")
-	w.Line("let b = sql_builder.InsertBuilder.New().Into(" + constPrefix + "_TABLE).Columns(" + insCols.Build() + ").Value(" + insVals.Build() + ")")
+	w.Line("let b = sql_builder.InsertBuilder.New().Into(" + constPrefix + "_TABLE).Columns(" +
+		insCols.Build() + ").Value(" + insVals.Build() + ")")
 	w.Line("match b.Build(" + dialectLit + ".ToSqlBuilder()) {")
 	w.Indent()
 	w.Line(".Ok(built) => .Ok(built)")
@@ -349,7 +382,8 @@ fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFie
 	w.Blank()
 
 	// SelectPage
-	w.Line("pub fun " + entityName + "SelectPage(req: orm.PageRequest, allowedOrder: Slice[String]) -> sql_builder.BuiltSql ! orm.OrmError {")
+	w.Line("pub fun " + entityName +
+		"SelectPage(req: orm.PageRequest, allowedOrder: Slice[String]) -> sql_builder.BuiltSql ! orm.OrmError {")
 	w.Indent()
 	w.Line("var w = orm.QueryWrapper.New(" + constPrefix + "_TABLE).Select(" + entityName + "Columns())")
 	if softDelIdx >= 0 {
@@ -399,7 +433,11 @@ fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFie
 			if !f.isId && f.updatable && !f.isSoftDelete {
 				let colConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(f.fieldName)
 				if f.isVersion {
-					let nextExpr = if f.linType == "I32" { "(entity." + f.fieldName + " as I64) + 1" } else { "entity." + f.fieldName + " + 1" }
+					let nextExpr = if f.linType == "I32" {
+						"(entity." + f.fieldName + " as I64) + 1"
+					} else {
+						"entity." + f.fieldName + " + 1"
+					}
 					w.Line("w = w.SetInt(" + colConst + ", " + nextExpr + ")")
 				} else {
 					let pExpr = match FieldSqlParamExpr(f.linType, "entity." + f.fieldName) {
@@ -420,7 +458,11 @@ fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFie
 		if versionIdx >= 0 {
 			let vf = fields[versionIdx]
 			let vConst = constPrefix + "_COL_" + gen_kit.ToUpperSnakeCase(vf.fieldName)
-			let vExpr = if vf.linType == "I32" { "entity." + vf.fieldName + " as I64" } else { "entity." + vf.fieldName }
+			let vExpr = if vf.linType == "I32" {
+				"entity." + vf.fieldName + " as I64"
+			} else {
+				"entity." + vf.fieldName
+			}
 			w.Line("w = w.EqInt(" + vConst + ", " + vExpr + ")")
 		}
 		w.Line("w.BuildUpdate(" + dialectLit + ")")
@@ -429,7 +471,8 @@ fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFie
 
 		// ExecUpdateById (enforces OptimisticLockConflict when @Version is present)
 		w.Blank()
-		w.Line("pub fun " + entityName + "ExecUpdateById(database: db.Database, entity: " + entityName + ") -> Unit ! orm.OrmError {")
+		w.Line("pub fun " + entityName + "ExecUpdateById(database: db.Database, entity: " +
+			entityName + ") -> Unit ! orm.OrmError {")
 		w.Indent()
 		w.Line("let built = try " + entityName + "UpdateById(entity)")
 		w.Line("let res = match database.ExecBuilt(built) {")
@@ -468,9 +511,9 @@ fun EmitEntityFile(st: gen.StructInfo, tableName: String, fields: List[EntityFie
 ///
 /// Inspects every struct annotated with `@Table`, validates table/column names and
 /// `@Id` / `@SoftDelete` / `@Version` constraints, and emits one deterministic `.lin`
-/// file per valid entity into the returned `gen.GenOutput`.
-pub fun GenerateOrmFromSnapshot(snap: gen.Snapshot, dialect: db.DbDialect) -> gen.GenOutput {
-	var out = gen.GenOutput.New()
+/// file per valid entity into the returned `gen.Output`.
+pub fun GenerateOrmFromSnapshot(snap: gen.Snapshot, dialect: db.DbDialect) -> gen.Output {
+	var out = gen.Output.New()
 	var emitted: I64 = 0
 	let limits = OrmLimits.Default()
 	var si: I64 = 0
@@ -478,7 +521,11 @@ pub fun GenerateOrmFromSnapshot(snap: gen.Snapshot, dialect: db.DbDialect) -> ge
 		let st = snap.structs[si]
 		if let .Some(tableAttr) = st.GetAttr("Table") {
 			if emitted >= limits.maxEntities {
-				out.Error(st.file, st.line, "orm: entity count exceeds maxEntities (" + limits.maxEntities.ToString() + ")")
+				out.Error(
+					st.file,
+					st.line,
+					"orm: entity count exceeds maxEntities (" + limits.maxEntities.ToString() + ")",
+				)
 				break
 			}
 			var tableName = gen_kit.ToSnakeCase(st.name)
@@ -500,7 +547,15 @@ pub fun GenerateOrmFromSnapshot(snap: gen.Snapshot, dialect: db.DbDialect) -> ge
 			}
 			if let .Some(meta) = ParseEntityFields(st, var out) {
 				let fileName = gen_kit.ToSnakeCase(st.name) + "_orm.lin"
-				let code = EmitEntityFile(st, tableName, meta.fields, meta.idIdx, meta.softDelIdx, meta.versionIdx, dialect)
+				let code = EmitEntityFile(
+					st,
+					tableName,
+					meta.fields,
+					meta.idIdx,
+					meta.softDelIdx,
+					meta.versionIdx,
+					dialect,
+				)
 				out.AddFile(fileName, code)
 				emitted += 1
 			}

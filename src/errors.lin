@@ -105,7 +105,9 @@ def OrmError {
 
 def OrmError: ToString {
 	pub fun ToString(self) -> String {
-		if self.message.Len() == 0 { return "orm " + self.kind.ToString() }
+		if self.message.Len() == 0 {
+			return "orm " + self.kind.ToString()
+		}
 		"orm " + self.kind.ToString() + ": " + self.message
 	}
 }
@@ -157,13 +159,13 @@ def OrmLimits {
 /// Returns `true` if `b` is an ASCII identifier start byte (`A..Z`, `a..z`, `_`).
 @NoGC
 fun IsIdentStartByte(b: U8) -> Bool {
-	b >= b'A' && b <= b'Z' || b >= b'a' && b <= b'z' || b == b'_'
+	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
 }
 
 /// Returns `true` if `b` is an ASCII identifier continuation byte (`A..Z`, `a..z`, `0..9`, `_`).
 @NoGC
 fun IsIdentContByte(b: U8) -> Bool {
-	IsIdentStartByte(b) || b >= b'0' && b <= b'9'
+	IsIdentStartByte(b) || (b >= b'0' && b <= b'9')
 }
 
 /// Strictly validates a SQL table or column identifier against `[A-Za-z_][A-Za-z0-9_]*`
@@ -171,8 +173,12 @@ fun IsIdentContByte(b: U8) -> Bool {
 pub fun CheckIdent(name: String) -> Unit ! OrmError {
 	let bytes = name.Bytes()
 	let n = bytes.Len()
-	if n == 0 { return .Err(OrmError.UnsafeQuery("identifier must not be empty")) }
-	if n > 128 { return .Err(OrmError.UnsafeQuery("identifier exceeds 128 bytes")) }
+	if n == 0 {
+		return .Err(OrmError.UnsafeQuery("identifier must not be empty"))
+	}
+	if n > 128 {
+		return .Err(OrmError.UnsafeQuery("identifier exceeds 128 bytes"))
+	}
 	var dots: I64 = 0
 	var segLen: I64 = 0
 	var i: I64 = 0
