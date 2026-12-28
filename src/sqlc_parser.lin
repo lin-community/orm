@@ -129,6 +129,28 @@ fun TryParseHeaderLine(bytes: Slice[U8], lineStart: I64, lineEnd: I64) -> ?Parse
 	.Ok(.Some(ParsedHeader{ name: name; kind: kind }))
 }
 
+fun HasString(list: List[String], target: String) -> Bool {
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun FindStringIdx(list: List[String], target: String) -> I64 {
+	var i: I64 = 0
+	for i < list.Len() {
+		if list[i] == target {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
 /// Scans `sqlTemplate` to extract unique `:paramName` placeholders in first-seen order.
 /// Skips single/double/backtick quoted segments, `--` comments, `/* ... */` comments, and `::` casts.
 /// Rejects unclosed quotes/block comments and enforces `limits.maxParams`.
@@ -136,6 +158,7 @@ fun ExtractTemplateParams(sqlTemplate: String, limits: OrmLimits) -> List[String
 	let bytes = sqlTemplate.Bytes()
 	let n = bytes.Len()
 	let params = List[String].WithCapacity(8)
+	var useMap = false
 	let seen = Map[String, Bool].New()
 	var i: I64 = 0
 	for i < n {
@@ -244,11 +267,26 @@ fun ExtractTemplateParams(sqlTemplate: String, limits: OrmLimits) -> List[String
 				nameEnd += 1
 			}
 			let paramName = String.FromBytes(bytes[nameStart..nameEnd])
-			if !seen.Has(paramName) {
+			let already = if useMap {
+				seen.Has(paramName)
+			} else {
+				HasString(params, paramName)
+			}
+			if !already {
 				if params.Len() >= limits.maxParams {
 					return .Err(OrmError.LimitExceeded("SQL template parameter count exceeds maxParams (" + limits.maxParams.ToString() + ")"))
 				}
-				seen.Set(paramName, true)
+				if !useMap && params.Len() == 16 {
+					useMap = true
+					var si: I64 = 0
+					for si < params.Len() {
+						seen.Set(params[si], true)
+						si += 1
+					}
+				}
+				if useMap {
+					seen.Set(paramName, true)
+				}
 				params.Push(paramName)
 			}
 			i = nameEnd
@@ -370,6 +408,12 @@ pub fun CompileSqlQueryWithLimits(
 	}
 	let sb = StringBuilder.WithCapacity(n + 32)
 	let outParams = List[sql_builder.SqlParam].WithCapacity(q.paramNames.Len() + 4)
+	let pgNames = List[String].WithCapacity(if q.paramNames.Len() < 16 {
+		q.paramNames.Len() + 1
+	} else {
+		16
+	})
+	var pgUseMap = false
 	let pgIndex = Map[String, I64].New()
 	let isPostgres = match dialect {
 		.Postgres => true
@@ -491,21 +535,36 @@ pub fun CompileSqlQueryWithLimits(
 				.None => return .Err(OrmError.InvalidSqlTemplate("missing bound parameter '" + paramName + "' for query '" + q.name + "'"))
 			}
 			if isPostgres {
-				match pgIndex.Get(paramName) {
-					.Some(existingIdx) => {
-						sb.AppendByte(b'$')
-						sb.AppendI64(existingIdx)
+				let existingIdx = if pgUseMap {
+					pgIndex.Get(paramName) ?? -1
+				} else {
+					let found = FindStringIdx(pgNames, paramName)
+					if found >= 0 { found + 1 } else { -1 }
+				}
+				if existingIdx >= 0 {
+					sb.AppendByte(b'$')
+					sb.AppendI64(existingIdx)
+				} else {
+					if outParams.Len() >= limits.maxParams {
+						return .Err(OrmError.LimitExceeded("compiled parameter count exceeds maxParams (" + limits.maxParams.ToString() + ")"))
 					}
-					.None => {
-						if outParams.Len() >= limits.maxParams {
-							return .Err(OrmError.LimitExceeded("compiled parameter count exceeds maxParams (" + limits.maxParams.ToString() + ")"))
+					let newIdx = outParams.Len() + 1
+					if !pgUseMap && pgNames.Len() == 16 {
+						pgUseMap = true
+						var pi0: I64 = 0
+						for pi0 < pgNames.Len() {
+							pgIndex.Set(pgNames[pi0], pi0 + 1)
+							pi0 += 1
 						}
-						let newIdx = outParams.Len() + 1
-						pgIndex.Set(paramName, newIdx)
-						outParams.Push(boundVal.ToSqlParam())
-						sb.AppendByte(b'$')
-						sb.AppendI64(newIdx)
 					}
+					if pgUseMap {
+						pgIndex.Set(paramName, newIdx)
+					} else {
+						pgNames.Push(paramName)
+					}
+					outParams.Push(boundVal.ToSqlParam())
+					sb.AppendByte(b'$')
+					sb.AppendI64(newIdx)
 				}
 			} else {
 				if outParams.Len() >= limits.maxParams {
