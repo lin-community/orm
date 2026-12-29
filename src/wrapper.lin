@@ -94,14 +94,14 @@ pub struct QueryWrapper {
 	pageErr: ?OrmError
 	softDeleteCol: String
 	softDeleteActiveVal: I64
-	softDeleteIsNull: Bool
-	softDeleteErr: ?OrmError
-	tenantCol: String
-	tenantVal: ?sql_builder.SqlParam
-	tenantErr: ?OrmError
-	optLockCol: String
-	optLockExpected: I64
-	optLockErr: ?OrmError
+	softDeleteIsNull: Bool = false
+	softDeleteErr: ?OrmError = .None
+	tenantCol: String = ""
+	tenantVal: ?sql_builder.SqlParam = .None
+	tenantErr: ?OrmError = .None
+	optLockCol: String = ""
+	optLockExpected: I64 = -1
+	optLockErr: ?OrmError = .None
 	limits: OrmLimits
 }
 
