@@ -57,6 +57,30 @@ fun BenchCompileSqlQueryPostgres(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchCompileSqlQueryPostgresInto(b: ^testing.Bench) {
+	let template = "SELECT id, name, email FROM sys_user WHERE tenant_id = :tenant_id AND status = :status AND id = :id AND 'literal :skip' <> :note -- :ignored\n"
+	let q = ParsedSqlQuery{
+		name: "FindUser"
+		kind: .One
+		sqlTemplate: template
+		paramNames: ["tenant_id", "status", "id", "note"]
+	}
+	let bound = Map[String, db.DbValue].New()
+	bound.Set("tenant_id", db.DbValue.Int(1001))
+	bound.Set("status", db.DbValue.Text("active"))
+	bound.Set("id", db.DbValue.Int(42))
+	bound.Set("note", db.DbValue.Text("ok"))
+	let outSql = List[U8].WithCapacity(256)
+	let outParams = List[sql_builder.SqlParam].WithCapacity(8)
+	b.Iter { =>
+		match CompileSqlQueryInto(q, .Postgres, bound, outSql, outParams) {
+			.Ok(_) => b.Keep(outSql.Len() + outParams.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
 fun BenchQueryWrapperSelect(b: ^testing.Bench) {
 	let allowed: List[String] = ["id", "created_at", "score"]
 	b.Iter { =>
@@ -69,6 +93,26 @@ fun BenchQueryWrapperSelect(b: ^testing.Bench) {
 			.OrderByAllowed("created_at", true, allowed.AsSlice())
 		match w.BuildSelect(.Postgres) {
 			.Ok(built) => b.Keep(built.sql.Len() + built.params.Len())
+			.Err(_) => b.Keep(-1)
+		}
+	}
+}
+
+@Bench
+fun BenchQueryWrapperSelectInto(b: ^testing.Bench) {
+	let allowed: List[String] = ["id", "created_at", "score"]
+	let w = QueryWrapper.New("sys_user")
+		.Select(["id", "user_name", "email"])
+		.WithSoftDelete("del_flag", 0)
+		.EqInt("tenant_id", 42)
+		.Gt("score", sql_builder.SqlParam.Int(80))
+		.Like("user_name", "lin%")
+		.OrderByAllowed("created_at", true, allowed.AsSlice())
+	let outSql = List[U8].WithCapacity(256)
+	let outParams = List[sql_builder.SqlParam].WithCapacity(8)
+	b.Iter { =>
+		match w.BuildSelectInto(.Postgres, outSql, outParams) {
+			.Ok(_) => b.Keep(outSql.Len() + outParams.Len())
 			.Err(_) => b.Keep(-1)
 		}
 	}

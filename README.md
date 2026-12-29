@@ -24,7 +24,7 @@ Add `orm` and its companion packages to `lin.toml` (using underscore aliases for
 
 ```toml
 [dependencies]
-"lin-community/orm" = "0.1.4"
+"lin-community/orm" = "0.1.6"
 "lin-community/db" = ">=0.2.0"
 sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.0" }
 gen_kit = { pkg = "lin-community/gen-kit", version = ">=0.1.0" }
@@ -96,8 +96,8 @@ let source = try orm.GenerateSqlcModule(queries, "users_repo")
 - Errors & limits: `OrmErrorKind`, `OrmError`, `OrmLimits`, `CheckIdent`, `CheckSimpleIdent`, `CheckOptimisticLock`
 - Attributes (`src/attrs.lin`): `@Table`, `@Id`, `@Column`, `@SoftDelete`, `@Version`
 - Pagination: `PageRequest`, `PageResult[T]`
-- Query wrapper: `QueryWrapper` (`New`, `WithLimits`, `Select`, `Set`, `SetInt`, `SetText`, `SetBool`, `SetNull`, `WithSoftDelete`, `Eq`, `EqInt`, `EqText`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `InInts`, `IsNull`, `IsNotNull`, `OrderByAllowed`, `Page`, `OrderByPageAllowed`, `BuildSelect`, `BuildCount`, `BuildUpdate`, `BuildDelete`, `BuildSoftDelete`)
-- SQL-First: `SqlCmdKind` (`One`, `Many`, `Exec`), `ParsedSqlQuery`, `ParseSqlQueries`, `ParseSqlQueriesWithLimits`, `CompileSqlQuery`, `CompileSqlQueryWithLimits`, `GenerateSqlcModule`
+- Query wrapper: `QueryWrapper` (`New`, `WithLimits`, `Select`, `Set`, `SetInt`, `SetText`, `SetBool`, `SetNull`, `WithSoftDelete`, `WithSoftDeleteNull`, `WithTenantInt`, `WithTenantStr`, `WithOptimisticLock`, `Eq`, `EqInt`, `EqText`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `InInts`, `InStrings`, `IsNull`, `IsNotNull`, `OrderByAllowed`, `Page`, `OrderByPageAllowed`, `BuildSelect`, `BuildSelectInto`, `BuildCount`, `BuildCountInto`, `BuildUpdate`, `BuildUpdateInto`, `BuildDelete`, `BuildDeleteInto`, `BuildSoftDelete`, `BuildSoftDeleteAt`)
+- SQL-First: `SqlCmdKind` (`One`, `Many`, `Exec`), `ParsedSqlQuery`, `ParseSqlQueries`, `ParseSqlQueriesWithLimits`, `ParseSqlQueriesInto`, `CompileSqlQuery`, `CompileSqlQueryWithLimits`, `CompileSqlQueryInto`, `CompileSqlQueryIntoWithLimits`, `GenerateSqlcModule`
 - Entity codegen (`@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)`): `GenerateOrmFromSnapshot`
 - Sessions & transactions: `OrmSession` (`FromDatabase`, `FromPool`, `FromPoolWithLimits`, `Database`, `Dialect`, `Limits`, `PoolStats`, `Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, `QueryWrapperRows`, `ExecUpdate`, `ExecDelete`, `WithTx`, `Close`), `OrmTx` (`RawTx`, `Dialect`, `Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, `QueryWrapperRows`, `ExecUpdate`, `ExecDelete`)
 - Batch eager preloading: `PreloadHasMany`, `PreloadHasManyStr`, `PreloadBelongsTo`, `PreloadBelongsToStr`
@@ -110,16 +110,18 @@ let source = try orm.GenerateSqlcModule(queries, "users_repo")
 - `OrderByAllowed` rejects any column not in the explicit allowlist or failing strict `[A-Za-z_][A-Za-z0-9_]*` (max 2 dot segments) validation. Passing non-empty `PageRequest.orderBy` to `Page` without prior allowlist validation also returns `OrmErrorKind.UnsafeQuery`.
 - Optimistic locking helpers return `OrmErrorKind.OptimisticLockConflict` when `rowsAffected == 0`.
 
-## Performance Baselines
+## Performance Benchmarks
 
-Measured with `lin bench . --samples 5 --time 200ms` (`lin 0.20.2`, `aarch64-macos`):
+Measured with `lin bench . --samples 5 --time 200ms` (`Lin 0.22.0-rc.1`, `aarch64-macos` Apple Silicon):
 
-| Benchmark | Median | Mean | +/- | B/op | allocs/op |
+| Benchmark | `0.1.5` Baseline | `0.1.6` Optimized | Speedup | B/op (`0.1.5 -> 0.1.6`) | allocs/op (`0.1.5 -> 0.1.6`) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseSqlTemplate100` | 1.3 ms | 1.4 ms | 17.8% | 93.1 KB | 1123 |
-| `BenchCompileSqlQueryPostgres` | 15.3 us | 15.3 us | 5.5% | 1.0 KB | 12 |
-| `BenchQueryWrapperSelect` | 38.8 us | 40.6 us | 13.8% | 4.4 KB | 35 |
-| `BenchPageBuild100` | 2.4 ms | 2.4 ms | 2.0% | 178.6 KB | 2507 |
+| `BenchParseSqlTemplate100` | 166.8 us | 117.7 us | **1.42x** | 59.9 KB -> 38.8 KB | 811 -> 421 |
+| `BenchCompileSqlQueryPostgres` | 2.4 us | 1.6 us | **1.50x** | 800 B -> 610 B | 10 -> 5 |
+| `BenchCompileSqlQueryPostgresInto` (zero-alloc) | 2.4 us (allocating) | 1.1 us | **2.18x** | 800 B -> **0 B** | 10 -> **0** |
+| `BenchQueryWrapperSelect` | 7.4 us | 3.6 us | **2.06x** | 4.4 KB -> 735 B | 35 -> 7 |
+| `BenchQueryWrapperSelectInto` (zero-alloc) | 7.4 us (allocating) | 1.7 us | **4.35x** | 4.4 KB -> **0 B** | 35 -> **0** |
+| `BenchPageBuild100` | 451.0 us | 250.3 us | **1.80x** | 178.2 KB -> 49.9 KB | 2501 -> 699 |
 
 ## Verification
 

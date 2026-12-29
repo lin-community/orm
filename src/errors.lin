@@ -157,82 +157,149 @@ def OrmLimits {
 }
 
 /// Returns `true` if `b` is an ASCII identifier start byte (`A..Z`, `a..z`, `_`).
+@Inline
 @NoGC
 fun IsIdentStartByte(b: U8) -> Bool {
 	(b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
 }
 
 /// Returns `true` if `b` is an ASCII identifier continuation byte (`A..Z`, `a..z`, `0..9`, `_`).
+@Inline
 @NoGC
 fun IsIdentContByte(b: U8) -> Bool {
 	IsIdentStartByte(b) || (b >= b'0' && b <= b'9')
 }
 
-/// Strictly validates a SQL table or column identifier against `[A-Za-z_][A-Za-z0-9_]*`
-/// with at most one dot separator (`schema.table` or `table.column`) and length <= 128 bytes.
-pub fun CheckIdent(name: String) -> Unit ! OrmError {
-	let bytes = name.Bytes()
+/// Validates raw identifier bytes against `[A-Za-z_][A-Za-z0-9_]*` with at most one dot separator
+/// and length <= 128 bytes.
+///
+/// Returns `-1` when valid without a dot, `>= 1` (the dot byte index) when valid with one dot,
+/// or a negative error code `<= -2` on failure:
+/// - `-2`: empty
+/// - `-3`: exceeds 128 bytes
+/// - `-4`: empty segment before dot
+/// - `-5`: more than 2 segments
+/// - `-6`: invalid segment start byte
+/// - `-7`: invalid continuation byte
+/// - `-8`: trailing dot
+@NoGC
+fun ValidateIdentDotPos(bytes: Slice[U8]) -> I64 {
 	let n = bytes.Len()
 	if n == 0 {
-		return .Err(OrmError.UnsafeQuery("identifier must not be empty"))
+		return -2
 	}
 	if n > 128 {
-		return .Err(OrmError.UnsafeQuery("identifier exceeds 128 bytes"))
+		return -3
 	}
-	var dots: I64 = 0
+	var dotPos: I64 = -1
 	var segLen: I64 = 0
 	var i: I64 = 0
 	for i < n {
 		let b = bytes[i]
 		if b == b'.' {
 			if segLen == 0 {
-				return .Err(OrmError.UnsafeQuery("identifier contains empty segment: " + name))
+				return -4
 			}
-			dots += 1
-			if dots > 1 {
-				return .Err(OrmError.UnsafeQuery("identifier supports at most 2 segments: " + name))
+			if dotPos >= 0 {
+				return -5
 			}
+			dotPos = i
 			segLen = 0
 		} else if segLen == 0 {
 			if !IsIdentStartByte(b) {
-				return .Err(OrmError.UnsafeQuery("invalid identifier start character in: " + name))
+				return -6
 			}
-			segLen += 1
+			segLen = 1
 		} else {
 			if !IsIdentContByte(b) {
-				return .Err(OrmError.UnsafeQuery("invalid identifier character in: " + name))
+				return -7
 			}
 			segLen += 1
 		}
 		i += 1
 	}
 	if segLen == 0 {
-		return .Err(OrmError.UnsafeQuery("identifier contains trailing dot: " + name))
+		return -8
 	}
+	dotPos
+}
+
+/// Validates `name` and returns `-1` (unqualified) or the dot byte offset (qualified `a.b`).
+fun CheckIdentDotPos(name: String) -> I64 ! OrmError {
+	let res = ValidateIdentDotPos(name.Bytes())
+	if res >= -1 {
+		return .Ok(res)
+	}
+	if res == -2 {
+		return .Err(OrmError.UnsafeQuery("identifier must not be empty"))
+	}
+	if res == -3 {
+		return .Err(OrmError.UnsafeQuery("identifier exceeds 128 bytes"))
+	}
+	if res == -4 {
+		return .Err(OrmError.UnsafeQuery("identifier contains empty segment: " + name))
+	}
+	if res == -5 {
+		return .Err(OrmError.UnsafeQuery("identifier supports at most 2 segments: " + name))
+	}
+	if res == -6 {
+		return .Err(OrmError.UnsafeQuery("invalid identifier start character in: " + name))
+	}
+	if res == -7 {
+		return .Err(OrmError.UnsafeQuery("invalid identifier character in: " + name))
+	}
+	.Err(OrmError.UnsafeQuery("identifier contains trailing dot: " + name))
+}
+
+/// Strictly validates a SQL table or column identifier against `[A-Za-z_][A-Za-z0-9_]*`
+/// with at most one dot separator (`schema.table` or `table.column`) and length <= 128 bytes.
+pub fun CheckIdent(name: String) -> Unit ! OrmError {
+	_ = try CheckIdentDotPos(name)
 	.Ok(.())
+}
+
+/// Validates a single unqualified identifier slice `bytes[start..end]` against
+/// `[A-Za-z_][A-Za-z0-9_]*` (length <= 128 bytes).
+/// Returns `0` on success, `-1` empty, `-2` > 128, `-3` invalid start, `-4` invalid cont.
+@NoGC
+fun ValidateSimpleIdentRange(bytes: Slice[U8], start: I64, end: I64) -> I64 {
+	let n = end - start
+	if n <= 0 {
+		return -1
+	}
+	if n > 128 {
+		return -2
+	}
+	if !IsIdentStartByte(bytes[start]) {
+		return -3
+	}
+	var i = start + 1
+	for i < end {
+		if !IsIdentContByte(bytes[i]) {
+			return -4
+		}
+		i += 1
+	}
+	0
 }
 
 /// Validates a single unqualified identifier `[A-Za-z_][A-Za-z0-9_]*` (length <= 128 bytes).
 pub fun CheckSimpleIdent(name: String, label: String) -> Unit ! OrmError {
 	let bytes = name.Bytes()
-	let n = bytes.Len()
-	if n == 0 {
+	let rc = ValidateSimpleIdentRange(bytes, 0, bytes.Len())
+	if rc == 0 {
+		return .Ok(.())
+	}
+	if rc == -1 {
 		return .Err(OrmError.InvalidSqlTemplate(label + " must not be empty"))
 	}
-	if n > 128 {
+	if rc == -2 {
 		return .Err(OrmError.InvalidSqlTemplate(label + " exceeds 128 bytes"))
 	}
-	if !IsIdentStartByte(bytes[0]) {
+	if rc == -3 {
 		return .Err(OrmError.InvalidSqlTemplate(label + " must start with ASCII letter or '_': " + name))
 	}
-	var i: I64 = 1
-	for i < n {
-		if !IsIdentContByte(bytes[i]) {
-			return .Err(OrmError.InvalidSqlTemplate(label + " contains invalid character: " + name))
-		}
-		i += 1
-	}
-	.Ok(.())
+	.Err(OrmError.InvalidSqlTemplate(label + " contains invalid character: " + name))
 }
 
 /// Verifies an optimistic-lock `UPDATE`/`DELETE` affected at least one row.

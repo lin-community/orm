@@ -723,3 +723,176 @@ fun TestTorture8CoroutineTenantOptimisticBatchRace(t: ^testing.Test) {
 	baseSession.Close()
 	t.Equal(driver.ActiveConns(), 0, "zero leaked physical connections")
 }
+
+@Test
+fun TestReusableIntoParitySpillAndImmutability(t: ^testing.Test) {
+	// 1. ParseSqlQueriesInto & CompileSqlQueryInto parity across >8 params and repeated params.
+	let sqlSrc = "-- name: WideFilter :many\n" +
+		"SELECT id FROM items WHERE p1 = :p1 AND p2 = :p2 AND p3 = :p3 AND p4 = :p4 " +
+		"AND p5 = :p5 AND p6 = :p6 AND p7 = :p7 AND p8 = :p8 AND p9 = :p9 AND p10 = :p10 AND dup = :p1 AND dup9 = :p9;\n"
+	let parsedBuf = List[ParsedSqlQuery].WithCapacity(4)
+	match ParseSqlQueriesInto(sqlSrc, OrmLimits.Default(), parsedBuf) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("ParseSqlQueriesInto failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(parsedBuf.Len(), 1)
+	t.Equal(parsedBuf[0].paramNames.Len(), 10)
+
+	let bound = Map[String, db.DbValue].New()
+	var pi: I64 = 1
+	for pi <= 10 {
+		bound.Set("p" + pi.ToString(), db.DbValue.Int(pi * 10))
+		pi += 1
+	}
+
+	let outSql = List[U8].WithCapacity(256)
+	let outParams = List[sql_builder.SqlParam].WithCapacity(16)
+	let expectedPg = match CompileSqlQuery(parsedBuf[0], .Postgres, bound) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match CompileSqlQueryInto(parsedBuf[0], .Postgres, bound, outSql, outParams) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(outSql.AsSlice()), expectedPg.sql, "CompileSqlQueryInto PG parity")
+	t.Equal(outParams.Len(), 10, "PG deduplicates :p1 and :p9")
+	t.Assert(expectedPg.sql.Contains("dup = $1 AND dup9 = $9"), "PG reused placeholders $1 and $9")
+
+	// Reuse same buffers for MySQL (must clear previous bytes & params cleanly)
+	let expectedMy = match CompileSqlQuery(parsedBuf[0], .Mysql, bound) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match CompileSqlQueryInto(parsedBuf[0], .Mysql, bound, outSql, outParams) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(outSql.AsSlice()), expectedMy.sql, "CompileSqlQueryInto MySQL parity")
+	t.Equal(outParams.Len(), 12, "MySQL emits positional ? for every occurrence")
+
+	// 2. QueryWrapper inline->spill (>3 columns, >3 wheres, >2 sets) + immutability branching + *Into parity.
+	let allowed: List[String] = ["id", "created_at"]
+	let base = QueryWrapper.New("public.orders")
+		.Select(["id", "tenant_id", "status", "total", "created_at"])
+		.WithTenantInt("tenant_id", 7)
+		.WithSoftDeleteNull("deleted_at")
+		.EqInt("status", 1)
+		.Gt("total", sql_builder.SqlParam.Int(100))
+		.Lt("total", sql_builder.SqlParam.Int(999))
+		.Like("note", "vip%")
+		.InInts("region", [10, 20])
+		.IsNotNull("paid_at")
+		.OrderByAllowed("created_at", true, allowed.AsSlice())
+		.Page(PageRequest.New(2, 25))
+
+	// Branching from immutable base must NOT mutate base!
+	let branchA = base.EqInt("channel", 1)
+	let branchB = base.EqInt("channel", 2)
+	let builtBase = match base.BuildSelect(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let builtA = match branchA.BuildSelect(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let builtB = match branchB.BuildSelect(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!builtBase.sql.Contains("channel"), "base wrapper stayed immutable")
+	t.Equal(builtA.params.Len(), builtBase.params.Len() + 1)
+	t.Equal(builtB.params.Len(), builtBase.params.Len() + 1)
+	t.Equal(builtA.sql, builtB.sql)
+
+	// BuildSelectInto, BuildCountInto, BuildUpdateInto, BuildDeleteInto parity
+	match base.BuildSelectInto(.Postgres, outSql, outParams) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtBase.sql, "BuildSelectInto parity")
+	t.Equal(outParams.Len(), builtBase.params.Len())
+
+	let builtCnt = match base.BuildCount(.Mysql) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match base.BuildCountInto(.Mysql, outSql, outParams) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtCnt.sql, "BuildCountInto MySQL parity")
+	t.Equal(outParams.Len(), builtCnt.params.Len())
+
+	let updW = base.SetInt("status", 2)
+		.SetText("note", "shipped")
+		.SetBool("archived", false)
+		.WithOptimisticLock("ver", 4)
+	let builtUpd = match updW.BuildUpdate(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match updW.BuildUpdateInto(.Postgres, outSql, outParams) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtUpd.sql, "BuildUpdateInto parity")
+	t.Equal(outParams.Len(), builtUpd.params.Len())
+
+	let builtDel = match base.BuildDelete(.Sqlite) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	match base.BuildDeleteInto(.Sqlite, outSql, outParams) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(String.FromBytes(outSql.AsSlice()), builtDel.sql, "BuildDeleteInto parity")
+	t.Equal(outParams.Len(), builtDel.params.Len())
+}
