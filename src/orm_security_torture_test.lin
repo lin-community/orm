@@ -1,0 +1,725 @@
+//! Multi-Tenant, Optimistic Lock, Soft-Delete, SQL Injection & Batch Chunking Torture Suite.
+
+@file:When(BuildTarget.IS_TEST)
+
+import db
+import sql_builder
+import std.testing
+
+fun ExpectOrmErrKind[T](t: ^testing.Test, res: T ! OrmError, expected: OrmErrorKind, msg: String) {
+	match res {
+		.Ok(_) => t.Fail("expected OrmError " + expected.ToString() + ": " + msg)
+		.Err(e) => t.Equal(e.kind, expected, msg + " (got " + e.ToString() + ")")
+	}
+}
+
+@Test
+fun TestTortureMultiTenantScopingCannotBeBypassed(t: ^testing.Test) {
+	// 1. Empty / zero / negative / whitespace / hostile tenant values MUST fail closed.
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders").WithTenantInt("tenant_id", 0).BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"tenant_id=0 must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders").WithTenantInt("tenant_id", -7).BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"tenant_id<0 must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders").WithTenantStr("tenant_id", "").BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"empty string tenant_id must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders").WithTenantStr("tenant_id", "   \t\n").BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"whitespace tenant_id must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders")
+			.WithTenantInt("tenant_id; DROP TABLE orders", 1)
+			.BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"hostile tenant column must fail",
+	)
+
+	// 2. Overriding an existing tenant scope with another tenant or column MUST fail closed!
+	let scoped = QueryWrapper.New("orders").WithTenantInt("tenant_id", 42).EqInt("id", 100)
+	ExpectOrmErrKind(
+		t,
+		scoped.WithTenantInt("tenant_id", 99).BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"overriding tenant_id 42 -> 99 must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		scoped.WithTenantInt("org_id", 42).BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"overriding tenant column must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		scoped.WithTenantStr("tenant_id", "42").BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"overriding tenant type must fail",
+	)
+	// Idempotent re-application of the EXACT same scope succeeds cleanly.
+	let idemSel = match scoped.WithTenantInt("tenant_id", 42).BuildSelect(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("idempotent tenant scope should pass: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(idemSel.sql, #"SELECT * FROM "orders" WHERE "tenant_id" = $1 AND "id" = $2"#)
+	t.Equal(idemSel.params.Len(), 2)
+
+	// 3. Conflicting WHERE filter or UPDATE SET hijacking tenant_id MUST fail closed!
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders")
+			.WithTenantInt("tenant_id", 42)
+			.EqInt("tenant_id", 99)
+			.BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"conflicting Eq tenant filter must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders")
+			.WithTenantInt("tenant_id", 42)
+			.Ne("tenant_id", sql_builder.SqlParam.Int(42))
+			.BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"Ne on tenant_id must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders")
+			.WithTenantInt("tenant_id", 42)
+			.IsNull("tenant_id")
+			.BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"IsNull on tenant_id must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders")
+			.WithTenantInt("tenant_id", 42)
+			.InInts("tenant_id", [42, 99])
+			.BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"InInts with foreign tenant must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders")
+			.WithTenantInt("tenant_id", 42)
+			.InInts("tenant_id", [])
+			.BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"empty InInts on tenant_id must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("orders")
+			.WithTenantInt("tenant_id", 42)
+			.SetInt("tenant_id", 99)
+			.EqInt("id", 1)
+			.BuildUpdate(.Postgres),
+		.UnsafeQuery,
+		"mutating tenant_id in UPDATE SET must fail",
+	)
+
+	// 4. Session-level tenant enforcement propagates to Query, Count, Update, Delete, and WithTx!
+	let driver = db.MockDriver.New(.Postgres)
+	let baseSession = OrmSession.FromDatabase(driver.Database())
+	ExpectOrmErrKind(t, baseSession.WithTenantInt("tenant_id", 0), .UnsafeQuery, "session tenant_id=0")
+	ExpectOrmErrKind(t, baseSession.WithTenantStr("tenant_id", "  "), .UnsafeQuery, "session blank tenant_id")
+
+	let tenantSession = match baseSession.WithTenantStr("tenant_id", "acme-corp") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Session itself cannot be re-scoped to another tenant!
+	ExpectOrmErrKind(t, tenantSession.WithTenantStr("tenant_id", "evil-corp"), .UnsafeQuery, "session override")
+
+	// Passing an unscoped wrapper into tenantSession automatically injects WHERE "tenant_id" = $1!
+	_ = match tenantSession.QueryWrapperRows(QueryWrapper.New("orders").EqInt("id", 7)) {
+		.Ok(_) => 0
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	_ = match tenantSession.QueryWrapperCount(QueryWrapper.New("orders").EqInt("status", 1)) {
+		.Ok(_) => 0
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Passing a mismatched-tenant wrapper into tenantSession MUST fail closed without hitting DB!
+	let sqlsBefore = driver.RecordedSqls().Len()
+	ExpectOrmErrKind(
+		t,
+		tenantSession.QueryWrapperRows(QueryWrapper.New("orders").WithTenantStr("tenant_id", "other-corp").EqInt("id", 7)),
+		.UnsafeQuery,
+		"mismatched wrapper tenant in session must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		tenantSession.WithTx { tx =>
+			_ = try tx.ExecUpdate(QueryWrapper.New("orders")
+				.WithTenantStr("tenant_id", "other-corp")
+				.SetInt("total", 0)
+				.EqInt("id", 7))
+			.Ok(.())
+		},
+		.UnsafeQuery,
+		"mismatched wrapper tenant in OrmTx must fail",
+	)
+	let sqls = driver.RecordedSqls()
+	t.Assert(sqls[0].Contains(#"WHERE "tenant_id" = $1 AND "id" = $2"#))
+	t.Assert(sqls[1].Contains(#"SELECT COUNT(*) FROM "orders" WHERE "tenant_id" = $1 AND "status" = $2"#))
+	t.Equal(sqlsBefore, 2)
+}
+
+@Test
+fun TestTortureOptimisticLockingConflictAndRollback(t: ^testing.Test) {
+	// 1. SQL generation checks: SET "version" = next AND WHERE ... AND "version" = expected
+	let w = QueryWrapper.New("accounts")
+		.WithTenantInt("tenant_id", 10)
+		.WithSoftDeleteNull("deleted_at")
+		.WithOptimisticLock("version", 3)
+		.SetInt("balance", 500)
+		.EqInt("id", 77)
+	let built = match w.BuildUpdate(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		built.sql,
+		#"UPDATE "accounts" SET "balance" = $1, "version" = $2 WHERE "tenant_id" = $3 AND "deleted_at" IS NULL AND "id" = $4 AND "version" = $5"#,
+	)
+	t.Equal(built.params.Len(), 5)
+
+	// Negative version, I64.MAX overflow, manual version overwrite, and hostile col MUST fail closed.
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("accounts")
+			.WithOptimisticLock("version", -1)
+			.SetInt("balance", 1)
+			.EqInt("id", 1)
+			.BuildUpdate(.Postgres),
+		.UnsafeQuery,
+		"negative version must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("accounts")
+			.WithOptimisticLock("version", 9223372036854775807)
+			.SetInt("balance", 1)
+			.EqInt("id", 1)
+			.BuildUpdate(.Postgres),
+		.LimitExceeded,
+		"I64.MAX version overflow must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("accounts")
+			.WithOptimisticLock("version", 1)
+			.SetInt("version", 99)
+			.SetInt("balance", 1)
+			.EqInt("id", 1)
+			.BuildUpdate(.Postgres),
+		.UnsafeQuery,
+		"manual overwrite of version column must fail",
+	)
+	ExpectOrmErrKind(
+		t,
+		QueryWrapper.New("accounts")
+			.WithOptimisticLock("version;DROP", 1)
+			.SetInt("balance", 1)
+			.EqInt("id", 1)
+			.BuildUpdate(.Postgres),
+		.UnsafeQuery,
+		"hostile version column must fail",
+	)
+
+	// 2. Execution: stale version (rowsAffected == 0) returns OptimisticLockConflict & rolls back Tx!
+	let driver = db.MockDriver.New(.Postgres)
+	let session = OrmSession.FromDatabase(driver.Database())
+
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 })
+	ExpectOrmErrKind(
+		t,
+		session.ExecUpdateOptimistic(w, "Account"),
+		.OptimisticLockConflict,
+		"rowsAffected=0 must return OptimisticLockConflict",
+	)
+
+	// Fresh version (rowsAffected == 1) succeeds cleanly.
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	match session.ExecUpdateOptimistic(w, "Account") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("expected optimistic update success: " + e.ToString())
+	}
+
+	// Inside WithTx: conflict triggers automatic ROLLBACK and preserves OptimisticLockConflict!
+	driver.ClearHistory()
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 })
+	ExpectOrmErrKind(
+		t,
+		session.WithTx(tx => tx.ExecUpdateOptimistic(w, "Account")),
+		.OptimisticLockConflict,
+		"Tx conflict must propagate OptimisticLockConflict",
+	)
+	let txSqls = driver.RecordedSqls()
+	t.Equal(txSqls[0], "BEGIN")
+	t.Equal(txSqls[txSqls.Len() - 1], "ROLLBACK")
+}
+
+@Test
+fun TestTortureSoftDeleteDeletedAtAcrossFindCountUpdateDelete(t: ^testing.Test) {
+	let base = QueryWrapper.New("documents")
+		.Select(["id", "title"])
+		.WithSoftDeleteNull("deleted_at")
+		.EqInt("owner_id", 5)
+
+	// Find (SELECT) excludes deleted rows (`deleted_at IS NULL`)
+	let sel = match base.BuildSelect(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(sel.sql, #"SELECT "id", "title" FROM "documents" WHERE "deleted_at" IS NULL AND "owner_id" = $1"#)
+	t.Equal(sel.params.Len(), 1)
+
+	// Count excludes deleted rows (`deleted_at IS NULL`)
+	let cnt = match base.BuildCount(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(cnt.sql, #"SELECT COUNT(*) FROM "documents" WHERE "deleted_at" IS NULL AND "owner_id" = $1"#)
+	t.Equal(cnt.params.Len(), 1)
+
+	// Update excludes deleted rows (`deleted_at IS NULL`)
+	let upd = match base.SetText("title", "Updated").BuildUpdate(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(upd.sql, #"UPDATE "documents" SET "title" = $1 WHERE "deleted_at" IS NULL AND "owner_id" = $2"#)
+	t.Equal(upd.params.Len(), 2)
+
+	// Soft-delete sets `deleted_at = $1` only where `deleted_at IS NULL`
+	let sdel = match QueryWrapper.New("documents")
+		.EqInt("id", 9)
+		.BuildSoftDeleteAt(.Postgres, "deleted_at", sql_builder.SqlParam.Int(1700000000)) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(sdel.sql, #"UPDATE "documents" SET "deleted_at" = $1 WHERE "deleted_at" IS NULL AND "id" = $2"#)
+	t.Equal(sdel.params.Len(), 2)
+
+	// Count with ONLY soft-delete (no extra wheres) still includes WHERE "deleted_at" IS NULL!
+	let cntOnlySd = match QueryWrapper.New("documents").WithSoftDeleteNull("deleted_at").BuildCount(.Sqlite) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(cntOnlySd.sql, #"SELECT COUNT(*) FROM "documents" WHERE "deleted_at" IS NULL"#)
+}
+
+@Test
+fun TestTortureSqlInjectionWhereColumnsAndOrderBy(t: ^testing.Test) {
+	let evilVal = "' OR '1'='1'; DROP TABLE users;--"
+	let allowed: List[String] = ["id", "created_at"]
+
+	// Values MUST always bind safely as parameters, NEVER appear in SQL!
+	let safe = match QueryWrapper.New("users")
+		.Select(["id", "email"])
+		.EqText("email", evilVal)
+		.Like("name", evilVal)
+		.InStrings("role", [evilVal, "admin"])
+		.OrderByAllowed("created_at", true, allowed.AsSlice())
+		.BuildSelect(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Assert(!safe.sql.Contains("DROP TABLE"), "SQL must never contain injected value")
+	t.Assert(!safe.sql.Contains("OR '1'='1'"), "SQL must never contain injected boolean")
+	t.Equal(safe.params.Len(), 4)
+
+	// Hostile identifiers in every position MUST fail closed with UnsafeQuery!
+	let hostileCols: List[String] = [
+		"", "id; DROP TABLE users;--", "id--comment", "id/*comment*/", "id\0null", "id\nnewline",
+		"1starts_digit", "a.b.c",
+	]
+	for bad in hostileCols {
+		ExpectOrmErrKind(t, QueryWrapper.New(bad).BuildSelect(.Postgres), .UnsafeQuery, "bad table")
+		ExpectOrmErrKind(
+			t,
+			QueryWrapper.New("users").Select([bad]).BuildSelect(.Postgres),
+			.UnsafeQuery,
+			"bad select col",
+		)
+		ExpectOrmErrKind(
+			t,
+			QueryWrapper.New("users").EqInt(bad, 1).BuildSelect(.Postgres),
+			.UnsafeQuery,
+			"bad where col",
+		)
+		ExpectOrmErrKind(
+			t,
+			QueryWrapper.New("users").InInts(bad, []).BuildSelect(.Postgres),
+			.UnsafeQuery,
+			"bad empty-IN col",
+		)
+		ExpectOrmErrKind(
+			t,
+			QueryWrapper.New("users").SetInt(bad, 1).EqInt("id", 1).BuildUpdate(.Postgres),
+			.UnsafeQuery,
+			"bad set col",
+		)
+		ExpectOrmErrKind(
+			t,
+			QueryWrapper.New("users").WithSoftDeleteNull(bad).BuildSelect(.Postgres),
+			.UnsafeQuery,
+			"bad soft-delete col",
+		)
+		ExpectOrmErrKind(
+			t,
+			QueryWrapper.New("users")
+				.OrderByAllowed(bad, false, allowed.AsSlice())
+				.BuildSelect(.Postgres),
+			.UnsafeQuery,
+			"bad orderBy col",
+		)
+	}
+}
+
+@Test
+fun TestTortureBatchInsertAndUpdateChunkingBoundaries(t: ^testing.Test) {
+	let cols: List[String] = ["id", "name"]
+	let makeRows = (count: I64) => {
+		let out = List[List[sql_builder.SqlParam]].WithCapacity(count)
+		var i: I64 = 0
+		for i < count {
+			out.Push([sql_builder.SqlParam.Int(i + 1), sql_builder.SqlParam.Text("u" + i.ToString())])
+			i += 1
+		}
+		out
+	}
+	let makeUpdates = (count: I64) => {
+		let out = List[QueryWrapper].WithCapacity(count)
+		var i: I64 = 0
+		for i < count {
+			out.Push(QueryWrapper.New("users").SetText("name", "v" + i.ToString()).EqInt("id", i + 1))
+			i += 1
+		}
+		out
+	}
+
+	let batchSize: I64 = 3
+	let limits = OrmLimits.Default()
+
+	// 1. BatchInsertBuild boundaries: 0, 1, batchSize (3), batchSize+1 (4), 2*batchSize (6)
+	let ins0 = match BatchInsertBuild("users", cols, makeRows(0), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(ins0.Len(), 0, "0 rows -> 0 chunks")
+
+	let ins1 = match BatchInsertBuild("users", cols, makeRows(1), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(ins1.Len(), 1, "1 row -> 1 chunk")
+	t.Equal(ins1[0].params.Len(), 2)
+
+	let insExact = match BatchInsertBuild("users", cols, makeRows(batchSize), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(insExact.Len(), 1, "exact batchSize -> 1 chunk")
+	t.Equal(insExact[0].params.Len(), 6)
+
+	let insPlus1 = match BatchInsertBuild("users", cols, makeRows(batchSize + 1), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(insPlus1.Len(), 2, "batchSize+1 -> 2 chunks")
+	t.Equal(insPlus1[0].params.Len(), 6, "first chunk full")
+	t.Equal(insPlus1[1].params.Len(), 2, "second chunk remainder=1")
+
+	let insDouble = match BatchInsertBuild("users", cols, makeRows(batchSize * 2), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(insDouble.Len(), 2, "2*batchSize -> 2 full chunks")
+	t.Equal(insDouble[0].params.Len(), 6)
+	t.Equal(insDouble[1].params.Len(), 6)
+
+	// Invalid batchSize, ragged row, hostile table, and maxParams overflow fail closed
+	ExpectOrmErrKind(t, BatchInsertBuild("users", cols, makeRows(1), 0, .Postgres, limits), .UnsafeQuery, "batchSize=0")
+	ExpectOrmErrKind(
+		t,
+		BatchInsertBuild("users", cols, makeRows(1), -2, .Postgres, limits),
+		.UnsafeQuery,
+		"batchSize<0",
+	)
+	ExpectOrmErrKind(
+		t,
+		BatchInsertBuild("users;DROP", cols, makeRows(1), 2, .Postgres, limits),
+		.UnsafeQuery,
+		"hostile table",
+	)
+	ExpectOrmErrKind(
+		t,
+		BatchInsertBuild("users", cols, [[sql_builder.SqlParam.Int(1)]], 2, .Postgres, limits),
+		.UnsafeQuery,
+		"ragged row",
+	)
+	ExpectOrmErrKind(
+		t,
+		BatchInsertBuild("users", cols, makeRows(3), 3, .Postgres, OrmLimits{ maxParams: 5 }),
+		.LimitExceeded,
+		"chunk params > maxParams",
+	)
+
+	// 2. BatchUpdateBuild boundaries: 0, 1, batchSize (3), batchSize+1 (4)
+	let upd0 = match BatchUpdateBuild(makeUpdates(0), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(upd0.Len(), 0)
+	let upd1 = match BatchUpdateBuild(makeUpdates(1), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(upd1.Len(), 1)
+	t.Equal(upd1[0].Len(), 1)
+	let updExact = match BatchUpdateBuild(makeUpdates(batchSize), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(updExact.Len(), 1)
+	t.Equal(updExact[0].Len(), 3)
+	let updPlus1 = match BatchUpdateBuild(makeUpdates(batchSize + 1), batchSize, .Postgres, limits) {
+		.Ok(cs) => cs
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(updPlus1.Len(), 2)
+	t.Equal(updPlus1[0].Len(), 3)
+	t.Equal(updPlus1[1].Len(), 1)
+
+	// 3. BatchInsertExec & BatchUpdateExec transactional execution + 0-row no-op + rollback on chunk error!
+	let driver = db.MockDriver.New(.Postgres)
+	let session = match OrmSession.FromDatabase(driver.Database()).WithTenantInt("tenant_id", 7) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	// Empty batches issue ZERO DB queries.
+	let zeroIns = match BatchInsertExec(session, "users", cols, makeRows(0), 3) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(zeroIns, 0)
+	let zeroUpd = match BatchUpdateExec(session, makeUpdates(0), 3) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(zeroUpd, 0)
+	t.Equal(driver.RecordedSqls().Len(), 0)
+
+	// 4 rows with batchSize=3 -> 2 INSERTs inside 1 transaction
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 3; lastInsertId: 0 })
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	let totalIns = match BatchInsertExec(session, "users", cols, makeRows(4), 3) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(totalIns, 4)
+
+	// Chunk #2 failure rolls back entire batch transaction!
+	driver.ClearHistory()
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 3; lastInsertId: 0 })
+	driver.PushError(db.DbError.Constraint("duplicate key"))
+	ExpectOrmErrKind(t, BatchInsertExec(session, "users", cols, makeRows(4), 3), .Db, "chunk failure propagates")
+	let failSqls = driver.RecordedSqls()
+	t.Equal(failSqls[failSqls.Len() - 1], "ROLLBACK", "chunk failure must roll back transaction")
+
+	// BatchUpdateExec automatically applies session tenant_id=7 to every update!
+	driver.ClearHistory()
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	let totalUpd = match BatchUpdateExec(session, makeUpdates(2), 1) {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(totalUpd, 2)
+	let updSqls = driver.RecordedSqls()
+	t.Assert(updSqls[1].Contains(#"WHERE "tenant_id" = $2 AND "id" = $3"#))
+}
+
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestTorture8CoroutineTenantOptimisticBatchRace(t: ^testing.Test) {
+	let driver = db.MockDriver.New(.Postgres)
+	let pool = match db.ConnectionPool.New(=> driver.Acquire(), db.PoolConfig{ maxOpen: 4; maxIdle: 4 }) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	let baseSession = OrmSession.FromPool(.Postgres, "mock-orm-race", pool)
+	defer {
+		baseSession.Close()
+	}
+
+	let workers: I64 = 8
+	let iters: I64 = 25
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < workers {
+		let tid = w + 1
+		let tSession = match baseSession.WithTenantInt("tenant_id", tid) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		tasks.Push(spawn {
+			var i: I64 = 0
+			for i < iters {
+				// Scoped soft-delete SELECT & COUNT
+				let q = QueryWrapper.New("orders")
+					.Select(["id", "total"])
+					.WithSoftDeleteNull("deleted_at")
+					.EqInt("id", i + 1)
+				if let .Err(_) = tSession.QueryWrapperRows(q) {
+					return false
+				}
+				if let .Err(_) = tSession.QueryWrapperCount(q) {
+					return false
+				}
+				// Cross-tenant bypass attempt MUST fail closed concurrently
+				let bad = QueryWrapper.New("orders")
+					.WithTenantInt("tenant_id", tid + 100)
+					.EqInt("id", 1)
+				match tSession.QueryWrapperRows(bad) {
+					.Ok(_) => return false
+					.Err(e) => {
+						if e.kind != .UnsafeQuery {
+							return false
+						}
+					}
+				}
+				// Batch insert build + transactional exec
+				let rows: List[List[sql_builder.SqlParam]] = [
+					[
+						sql_builder.SqlParam.Int(tid), sql_builder.SqlParam.Int(i),
+					],
+					[
+						sql_builder.SqlParam.Int(tid), sql_builder.SqlParam.Int(i + 1),
+					],
+					[
+						sql_builder.SqlParam.Int(tid), sql_builder.SqlParam.Int(i + 2),
+					],
+				]
+				if let .Err(_) = BatchInsertExec(tSession, "events", ["tenant_id", "seq"], rows, 2) {
+					return false
+				}
+				i += 1
+			}
+			true
+		})
+		w += 1
+	}
+
+	var ti: I64 = 0
+	for ti < tasks.Len() {
+		t.Assert(tasks[ti].Join(), "concurrent ORM worker failed")
+		ti += 1
+	}
+
+	match baseSession.PoolStats() {
+		.Some(st) => {
+			t.Equal(st.inUse, 0, "zero leaked pool connections")
+			t.Equal(st.open <= 4, true, "pool respected maxOpen=4")
+		}
+		.None => t.Fail("expected PoolStats")
+	}
+	baseSession.Close()
+	t.Equal(driver.ActiveConns(), 0, "zero leaked physical connections")
+}

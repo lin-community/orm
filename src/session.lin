@@ -3,11 +3,24 @@
 import db
 import sql_builder
 
+fun ApplyTenantScope(wrapper: QueryWrapper, tenantCol: String, tenantVal: ?sql_builder.SqlParam) -> QueryWrapper {
+	if tenantCol.Len() == 0 {
+		return wrapper
+	}
+	match tenantVal {
+		.Some(.Int(tid)) => wrapper.WithTenantInt(tenantCol, tid)
+		.Some(.Text(tid)) => wrapper.WithTenantStr(tenantCol, tid)
+		_ => wrapper
+	}
+}
+
 /// Active ORM transaction handle backed by `db.Tx` with dialect-aware `QueryWrapper` execution.
 pub struct OrmTx {
 	tx: db.Tx
 	dialect: db.DbDialect
 	limits: OrmLimits
+	tenantCol: String = ""
+	tenantVal: ?sql_builder.SqlParam = .None
 }
 
 def OrmTx {
@@ -55,19 +68,36 @@ def OrmTx {
 
 	/// Builds and executes a `QueryWrapper` `SELECT` query inside this transaction.
 	pub fun QueryWrapperRows(self, wrapper: QueryWrapper) -> db.QueryResult ! OrmError {
-		let built = try wrapper.WithLimits(self.limits).BuildSelect(self.dialect)
+		let scoped = ApplyTenantScope(wrapper, self.tenantCol, self.tenantVal)
+		let built = try scoped.WithLimits(self.limits).BuildSelect(self.dialect)
+		self.QueryBuilt(built)
+	}
+
+	/// Builds and executes a `QueryWrapper` `SELECT COUNT(*)` query inside this transaction.
+	pub fun QueryWrapperCount(self, wrapper: QueryWrapper) -> db.QueryResult ! OrmError {
+		let scoped = ApplyTenantScope(wrapper, self.tenantCol, self.tenantVal)
+		let built = try scoped.WithLimits(self.limits).BuildCount(self.dialect)
 		self.QueryBuilt(built)
 	}
 
 	/// Builds and executes a `QueryWrapper` `UPDATE` statement inside this transaction.
 	pub fun ExecUpdate(self, wrapper: QueryWrapper) -> db.ExecResult ! OrmError {
-		let built = try wrapper.WithLimits(self.limits).BuildUpdate(self.dialect)
+		let scoped = ApplyTenantScope(wrapper, self.tenantCol, self.tenantVal)
+		let built = try scoped.WithLimits(self.limits).BuildUpdate(self.dialect)
 		self.ExecBuilt(built)
+	}
+
+	/// Builds and executes an optimistic-locked `QueryWrapper` `UPDATE` inside this transaction,
+	/// returning `OrmErrorKind.OptimisticLockConflict` when `rowsAffected == 0`.
+	pub fun ExecUpdateOptimistic(self, wrapper: QueryWrapper, entityName: String) -> Unit ! OrmError {
+		let res = try self.ExecUpdate(wrapper)
+		CheckOptimisticLock(res, entityName)
 	}
 
 	/// Builds and executes a `QueryWrapper` `DELETE` statement inside this transaction.
 	pub fun ExecDelete(self, wrapper: QueryWrapper) -> db.ExecResult ! OrmError {
-		let built = try wrapper.WithLimits(self.limits).BuildDelete(self.dialect)
+		let scoped = ApplyTenantScope(wrapper, self.tenantCol, self.tenantVal)
+		let built = try scoped.WithLimits(self.limits).BuildDelete(self.dialect)
 		self.ExecBuilt(built)
 	}
 }
@@ -76,6 +106,8 @@ def OrmTx {
 pub struct OrmSession {
 	database: db.Database
 	limits: OrmLimits
+	tenantCol: String = ""
+	tenantVal: ?sql_builder.SqlParam = .None
 }
 
 def OrmSession {
@@ -104,6 +136,56 @@ def OrmSession {
 		}
 		let database = db.Database.FromPool(dialect, driverName, pool, dbLimits)
 		.Ok(OrmSession{ database: database; limits: ormLimits })
+	}
+
+	/// Returns a tenant-scoped copy of this session enforcing `col = tenantId` on all wrapper operations.
+	///
+	/// Fails closed on invalid `col`, `tenantId <= 0`, or attempted override of an existing tenant scope.
+	pub fun WithTenantInt(self, col: String, tenantId: I64) -> OrmSession ! OrmError {
+		try CheckIdent(col)
+		if tenantId <= 0 {
+			return .Err(OrmError.UnsafeQuery("tenant_id must be positive"))
+		}
+		let param = sql_builder.SqlParam.Int(tenantId)
+		if self.tenantCol.Len() > 0 {
+			let sameCol = self.tenantCol == col
+			let sameVal = match self.tenantVal {
+				.Some(existing) => SqlParamEqual(existing, param)
+				.None => false
+			}
+			if !sameCol || !sameVal {
+				return .Err(OrmError.UnsafeQuery("cannot override or bypass existing session tenant scope"))
+			}
+		}
+		var s = self
+		s.tenantCol = col
+		s.tenantVal = .Some(param)
+		.Ok(s)
+	}
+
+	/// Returns a tenant-scoped copy of this session enforcing `col = tenantId` on all wrapper operations.
+	///
+	/// Fails closed on invalid `col`, empty/whitespace `tenantId`, or attempted override of an existing tenant scope.
+	pub fun WithTenantStr(self, col: String, tenantId: String) -> OrmSession ! OrmError {
+		try CheckIdent(col)
+		if tenantId.Trim().Len() == 0 {
+			return .Err(OrmError.UnsafeQuery("tenant_id must not be empty"))
+		}
+		let param = sql_builder.SqlParam.Text(tenantId)
+		if self.tenantCol.Len() > 0 {
+			let sameCol = self.tenantCol == col
+			let sameVal = match self.tenantVal {
+				.Some(existing) => SqlParamEqual(existing, param)
+				.None => false
+			}
+			if !sameCol || !sameVal {
+				return .Err(OrmError.UnsafeQuery("cannot override or bypass existing session tenant scope"))
+			}
+		}
+		var s = self
+		s.tenantCol = col
+		s.tenantVal = .Some(param)
+		.Ok(s)
 	}
 
 	/// Returns the underlying `db.Database`.
@@ -160,19 +242,36 @@ def OrmSession {
 
 	/// Builds and executes a `QueryWrapper` `SELECT` query.
 	pub fun QueryWrapperRows(self, wrapper: QueryWrapper) -> db.QueryResult ! OrmError {
-		let built = try wrapper.WithLimits(self.limits).BuildSelect(self.database.Dialect())
+		let scoped = ApplyTenantScope(wrapper, self.tenantCol, self.tenantVal)
+		let built = try scoped.WithLimits(self.limits).BuildSelect(self.database.Dialect())
+		self.QueryBuilt(built)
+	}
+
+	/// Builds and executes a `QueryWrapper` `SELECT COUNT(*)` query.
+	pub fun QueryWrapperCount(self, wrapper: QueryWrapper) -> db.QueryResult ! OrmError {
+		let scoped = ApplyTenantScope(wrapper, self.tenantCol, self.tenantVal)
+		let built = try scoped.WithLimits(self.limits).BuildCount(self.database.Dialect())
 		self.QueryBuilt(built)
 	}
 
 	/// Builds and executes a `QueryWrapper` `UPDATE` statement.
 	pub fun ExecUpdate(self, wrapper: QueryWrapper) -> db.ExecResult ! OrmError {
-		let built = try wrapper.WithLimits(self.limits).BuildUpdate(self.database.Dialect())
+		let scoped = ApplyTenantScope(wrapper, self.tenantCol, self.tenantVal)
+		let built = try scoped.WithLimits(self.limits).BuildUpdate(self.database.Dialect())
 		self.ExecBuilt(built)
+	}
+
+	/// Builds and executes an optimistic-locked `QueryWrapper` `UPDATE`,
+	/// returning `OrmErrorKind.OptimisticLockConflict` when `rowsAffected == 0`.
+	pub fun ExecUpdateOptimistic(self, wrapper: QueryWrapper, entityName: String) -> Unit ! OrmError {
+		let res = try self.ExecUpdate(wrapper)
+		CheckOptimisticLock(res, entityName)
 	}
 
 	/// Builds and executes a `QueryWrapper` `DELETE` statement.
 	pub fun ExecDelete(self, wrapper: QueryWrapper) -> db.ExecResult ! OrmError {
-		let built = try wrapper.WithLimits(self.limits).BuildDelete(self.database.Dialect())
+		let scoped = ApplyTenantScope(wrapper, self.tenantCol, self.tenantVal)
+		let built = try scoped.WithLimits(self.limits).BuildDelete(self.database.Dialect())
 		self.ExecBuilt(built)
 	}
 
@@ -181,8 +280,16 @@ def OrmSession {
 		let capturedErr: ^?OrmError = box .None
 		let dialect = self.database.Dialect()
 		let limits = self.limits
+		let tCol = self.tenantCol
+		let tVal = self.tenantVal
 		let dbRes = self.database.WithTx { rawTx =>
-			let otx = OrmTx{ tx: rawTx; dialect: dialect; limits: limits }
+			let otx = OrmTx{
+				tx: rawTx
+				dialect: dialect
+				limits: limits
+				tenantCol: tCol
+				tenantVal: tVal
+			}
 			match fn(otx) {
 				.Ok(_) => .Ok(.())
 				.Err(oe) => {

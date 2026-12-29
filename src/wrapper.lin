@@ -28,6 +28,57 @@ fun IsAllowedColumn(col: String, allowed: Slice[String]) -> Bool {
 	false
 }
 
+fun SqlParamEqual(a: sql_builder.SqlParam, b: sql_builder.SqlParam) -> Bool {
+	match a {
+		.Null => match b {
+			.Null => true
+			_ => false
+		}
+		.Bool(x) => match b {
+			.Bool(y) => x == y
+			_ => false
+		}
+		.Int(x) => match b {
+			.Int(y) => x == y
+			_ => false
+		}
+		.Float(x) => match b {
+			.Float(y) => x == y
+			_ => false
+		}
+		.Text(x) => match b {
+			.Text(y) => x == y
+			_ => false
+		}
+		.Bytes(x) => match b {
+			.Bytes(y) => {
+				if x.Len() != y.Len() {
+					return false
+				}
+				var i: I64 = 0
+				for i < x.Len() {
+					if x[i] != y[i] {
+						return false
+					}
+					i += 1
+				}
+				true
+			}
+			_ => false
+		}
+	}
+}
+
+fun IdentMatchesScopeCol(ident: String, scopeCol: String) -> Bool {
+	if ident == scopeCol {
+		return true
+	}
+	if ident.EndsWith("." + scopeCol) {
+		return true
+	}
+	false
+}
+
 /// Immutable fluent query wrapper targeting a single SQL table.
 ///
 /// All predicate values bind as parameters through `sql_builder.Cond`.
@@ -43,6 +94,14 @@ pub struct QueryWrapper {
 	pageErr: ?OrmError
 	softDeleteCol: String
 	softDeleteActiveVal: I64
+	softDeleteIsNull: Bool
+	softDeleteErr: ?OrmError
+	tenantCol: String
+	tenantVal: ?sql_builder.SqlParam
+	tenantErr: ?OrmError
+	optLockCol: String
+	optLockExpected: I64
+	optLockErr: ?OrmError
 	limits: OrmLimits
 }
 
@@ -60,6 +119,14 @@ def QueryWrapper {
 			pageErr: .None
 			softDeleteCol: ""
 			softDeleteActiveVal: 0
+			softDeleteIsNull: false
+			softDeleteErr: .None
+			tenantCol: ""
+			tenantVal: .None
+			tenantErr: .None
+			optLockCol: ""
+			optLockExpected: -1
+			optLockErr: .None
 			limits: OrmLimits.Default()
 		}
 	}
@@ -105,11 +172,116 @@ def QueryWrapper {
 		self.Set(col, sql_builder.SqlParam.Null)
 	}
 
-	/// Enables soft-delete filtering (`col = activeVal`) on generated `SELECT` / `COUNT` / `UPDATE` / `DELETE`.
+	/// Enables integer soft-delete filtering (`col = activeVal`) on generated `SELECT` / `COUNT` / `UPDATE` / `DELETE`.
 	pub fun WithSoftDelete(self, col: String, activeVal: I64) -> QueryWrapper {
 		var w = self
+		if let .Err(e) = CheckIdent(col) {
+			w.softDeleteErr = .Some(OrmError.UnsafeQuery("invalid soft-delete column: " + e.message))
+			return w
+		}
 		w.softDeleteCol = col
 		w.softDeleteActiveVal = activeVal
+		w.softDeleteIsNull = false
+		w.softDeleteErr = .None
+		w
+	}
+
+	/// Enables timestamp soft-delete filtering (`col IS NULL`, e.g. `deleted_at IS NULL`)
+	/// across generated `SELECT` / `COUNT` / `UPDATE` / `DELETE`.
+	pub fun WithSoftDeleteNull(self, col: String) -> QueryWrapper {
+		var w = self
+		if let .Err(e) = CheckIdent(col) {
+			w.softDeleteErr = .Some(OrmError.UnsafeQuery("invalid soft-delete column: " + e.message))
+			return w
+		}
+		w.softDeleteCol = col
+		w.softDeleteActiveVal = 0
+		w.softDeleteIsNull = true
+		w.softDeleteErr = .None
+		w
+	}
+
+	/// Enforces fail-closed integer multi-tenant scoping (`col = tenantId`) across all built SQL.
+	///
+	/// Rejects invalid column names, non-positive `tenantId <= 0`, and any attempt to override
+	/// an already-bound tenant scope with a different column or tenant ID.
+	pub fun WithTenantInt(self, col: String, tenantId: I64) -> QueryWrapper {
+		var w = self
+		if let .Err(e) = CheckIdent(col) {
+			w.tenantErr = .Some(OrmError.UnsafeQuery("invalid tenant column: " + e.message))
+			return w
+		}
+		if tenantId <= 0 {
+			w.tenantErr = .Some(OrmError.UnsafeQuery("tenant_id must be positive"))
+			return w
+		}
+		let param = sql_builder.SqlParam.Int(tenantId)
+		if self.tenantCol.Len() > 0 {
+			let sameCol = self.tenantCol == col
+			let sameVal = match self.tenantVal {
+				.Some(existing) => SqlParamEqual(existing, param)
+				.None => false
+			}
+			if !sameCol || !sameVal {
+				w.tenantErr = .Some(OrmError.UnsafeQuery("cannot override or bypass existing tenant scope"))
+				return w
+			}
+		}
+		w.tenantCol = col
+		w.tenantVal = .Some(param)
+		w
+	}
+
+	/// Enforces fail-closed string multi-tenant scoping (`col = tenantId`) across all built SQL.
+	///
+	/// Rejects invalid column names, empty/whitespace `tenantId`, and any attempt to override
+	/// an already-bound tenant scope with a different column or tenant ID.
+	pub fun WithTenantStr(self, col: String, tenantId: String) -> QueryWrapper {
+		var w = self
+		if let .Err(e) = CheckIdent(col) {
+			w.tenantErr = .Some(OrmError.UnsafeQuery("invalid tenant column: " + e.message))
+			return w
+		}
+		if tenantId.Trim().Len() == 0 {
+			w.tenantErr = .Some(OrmError.UnsafeQuery("tenant_id must not be empty"))
+			return w
+		}
+		let param = sql_builder.SqlParam.Text(tenantId)
+		if self.tenantCol.Len() > 0 {
+			let sameCol = self.tenantCol == col
+			let sameVal = match self.tenantVal {
+				.Some(existing) => SqlParamEqual(existing, param)
+				.None => false
+			}
+			if !sameCol || !sameVal {
+				w.tenantErr = .Some(OrmError.UnsafeQuery("cannot override or bypass existing tenant scope"))
+				return w
+			}
+		}
+		w.tenantCol = col
+		w.tenantVal = .Some(param)
+		w
+	}
+
+	/// Enables optimistic locking on `BuildUpdate`: appends `SET versionCol = expectedVersion + 1`
+	/// and `WHERE ... AND versionCol = expectedVersion`.
+	pub fun WithOptimisticLock(self, versionCol: String, expectedVersion: I64) -> QueryWrapper {
+		var w = self
+		if let .Err(e) = CheckIdent(versionCol) {
+			w.optLockErr = .Some(OrmError.UnsafeQuery("invalid optimistic lock column: " + e.message))
+			return w
+		}
+		if expectedVersion < 0 {
+			w.optLockErr = .Some(OrmError.UnsafeQuery("optimistic lock version must be non-negative"))
+			return w
+		}
+		if expectedVersion >= 9223372036854775807 {
+			w.optLockErr = .Some(OrmError.LimitExceeded("optimistic lock version overflows I64"))
+			return w
+		}
+		w.optLockCol = versionCol
+		w.optLockExpected = expectedVersion
+		w.optLockErr = .None
 		w
 	}
 
@@ -179,6 +351,13 @@ def QueryWrapper {
 		w
 	}
 
+	/// Appends `col IN (vals...)` with each string bound as a parameter.
+	pub fun InStrings(self, col: String, vals: List[String]) -> QueryWrapper {
+		var w = self
+		w.wheres = AppendWrapperOne[sql_builder.Cond](self.wheres, sql_builder.Cond.InStrings(col, vals))
+		w
+	}
+
 	/// Appends `col IS NULL`.
 	pub fun IsNull(self, col: String) -> QueryWrapper {
 		var w = self
@@ -243,6 +422,12 @@ def QueryWrapper {
 
 	fun ValidateCommon(self) -> Unit ! OrmError {
 		try self.limits.Validate()
+		if let .Some(te) = self.tenantErr {
+			return .Err(te)
+		}
+		if let .Some(sde) = self.softDeleteErr {
+			return .Err(sde)
+		}
 		try CheckIdent(self.table)
 		if self.columns.Len() > self.limits.maxColumns {
 			return .Err(OrmError.LimitExceeded("column count exceeds maxColumns (" + self.limits.maxColumns.ToString() + ")"))
@@ -260,33 +445,112 @@ def QueryWrapper {
 		var si: I64 = 0
 		for si < self.sets.Len() {
 			try CheckIdent(self.sets[si].column)
+			if self.tenantCol.Len() > 0 && IdentMatchesScopeCol(self.sets[si].column, self.tenantCol) {
+				return .Err(OrmError.UnsafeQuery("cannot modify tenant scope column in UPDATE: " + self.sets[si].column))
+			}
 			si += 1
 		}
 		if self.softDeleteCol.Len() > 0 {
 			try CheckIdent(self.softDeleteCol)
 		}
+		if self.tenantCol.Len() > 0 {
+			try CheckIdent(self.tenantCol)
+		}
 		try self.ValidateWhereIdents()
+		if self.tenantCol.Len() > 0 {
+			if let .Some(tVal) = self.tenantVal {
+				try self.ValidateTenantWhereGuards(tVal)
+			} else {
+				return .Err(OrmError.UnsafeQuery("tenant scope is missing bound value"))
+			}
+		}
+		.Ok(.())
+	}
+
+	fun ValidateCondIdent(self, cond: sql_builder.Cond) -> Unit ! OrmError {
+		match cond {
+			.Eq(col, _) => try CheckIdent(col)
+			.Ne(col, _) => try CheckIdent(col)
+			.Lt(col, _) => try CheckIdent(col)
+			.Lte(col, _) => try CheckIdent(col)
+			.Gt(col, _) => try CheckIdent(col)
+			.Gte(col, _) => try CheckIdent(col)
+			.In(col, _) => try CheckIdent(col)
+			.NotIn(col, _) => try CheckIdent(col)
+			.Like(col, _) => try CheckIdent(col)
+			.IsNull(col) => try CheckIdent(col)
+			.IsNotNull(col) => try CheckIdent(col)
+			.Between(col, _, _) => try CheckIdent(col)
+			.And(items) => {
+				for item in items {
+					try self.ValidateCondIdent(item)
+				}
+			}
+			.Or(items) => {
+				for item in items {
+					try self.ValidateCondIdent(item)
+				}
+			}
+			.NotOf(items) => {
+				for item in items {
+					try self.ValidateCondIdent(item)
+				}
+			}
+			_ => {}
+		}
 		.Ok(.())
 	}
 
 	fun ValidateWhereIdents(self) -> Unit ! OrmError {
 		var i: I64 = 0
 		for i < self.wheres.Len() {
-			match self.wheres[i] {
-				.Eq(col, _) => try CheckIdent(col)
-				.Ne(col, _) => try CheckIdent(col)
-				.Lt(col, _) => try CheckIdent(col)
-				.Lte(col, _) => try CheckIdent(col)
-				.Gt(col, _) => try CheckIdent(col)
-				.Gte(col, _) => try CheckIdent(col)
-				.In(col, _) => try CheckIdent(col)
-				.NotIn(col, _) => try CheckIdent(col)
-				.Like(col, _) => try CheckIdent(col)
-				.IsNull(col) => try CheckIdent(col)
-				.IsNotNull(col) => try CheckIdent(col)
-				.Between(col, _, _) => try CheckIdent(col)
-				_ => {}
+			try self.ValidateCondIdent(self.wheres[i])
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	fun ValidateCondTenantGuard(self, cond: sql_builder.Cond, expected: sql_builder.SqlParam) -> Unit ! OrmError {
+		let tCol = self.tenantCol
+		match cond {
+			.Eq(col, val) => {
+				if IdentMatchesScopeCol(col, tCol) && !SqlParamEqual(val, expected) {
+					return .Err(OrmError.UnsafeQuery("conflicting tenant filter on scoped query"))
+				}
 			}
+			.Ne(col, _) | .Lt(col, _) | .Lte(col, _) | .Gt(col, _) | .Gte(col, _) |
+				.Like(col, _) | .IsNull(col) | .IsNotNull(col) | .Between(col, _, _) |
+				.NotIn(col, _) => {
+				if IdentMatchesScopeCol(col, tCol) {
+					return .Err(OrmError.UnsafeQuery("disallowed tenant filter predicate on scoped query"))
+				}
+			}
+			.In(col, vals) => {
+				if IdentMatchesScopeCol(col, tCol) {
+					if vals.Len() == 0 {
+						return .Err(OrmError.UnsafeQuery("empty tenant filter on scoped query"))
+					}
+					for v in vals {
+						if !SqlParamEqual(v, expected) {
+							return .Err(OrmError.UnsafeQuery("conflicting tenant filter value in IN clause"))
+						}
+					}
+				}
+			}
+			.And(items) | .Or(items) | .NotOf(items) => {
+				for item in items {
+					try self.ValidateCondTenantGuard(item, expected)
+				}
+			}
+			_ => {}
+		}
+		.Ok(.())
+	}
+
+	fun ValidateTenantWhereGuards(self, expected: sql_builder.SqlParam) -> Unit ! OrmError {
+		var i: I64 = 0
+		for i < self.wheres.Len() {
+			try self.ValidateCondTenantGuard(self.wheres[i], expected)
 			i += 1
 		}
 		.Ok(.())
@@ -315,8 +579,17 @@ def QueryWrapper {
 		if self.columns.Len() > 0 {
 			sb = sb.Columns(self.columns)
 		}
+		if self.tenantCol.Len() > 0 {
+			if let .Some(tVal) = self.tenantVal {
+				sb = sb.WhereEq(self.tenantCol, tVal)
+			}
+		}
 		if self.softDeleteCol.Len() > 0 {
-			sb = sb.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+			if self.softDeleteIsNull {
+				sb = sb.Where(sql_builder.Cond.IsNull(self.softDeleteCol))
+			} else {
+				sb = sb.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+			}
 		}
 		var i: I64 = 0
 		for i < self.wheres.Len() {
@@ -349,8 +622,17 @@ def QueryWrapper {
 		sb.Append("SELECT COUNT(*) FROM ")
 		sb.Append(qTable)
 		var helper = sql_builder.SelectBuilder.New().From(self.table)
+		if self.tenantCol.Len() > 0 {
+			if let .Some(tVal) = self.tenantVal {
+				helper = helper.WhereEq(self.tenantCol, tVal)
+			}
+		}
 		if self.softDeleteCol.Len() > 0 {
-			helper = helper.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+			if self.softDeleteIsNull {
+				helper = helper.Where(sql_builder.Cond.IsNull(self.softDeleteCol))
+			} else {
+				helper = helper.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+			}
 		}
 		var i: I64 = 0
 		for i < self.wheres.Len() {
@@ -361,7 +643,7 @@ def QueryWrapper {
 			.Ok(b) => b
 			.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
 		}
-		if self.wheres.Len() > 0 || self.softDeleteCol.Len() > 0 {
+		if self.wheres.Len() > 0 || self.softDeleteCol.Len() > 0 || self.tenantCol.Len() > 0 {
 			let marker = " WHERE "
 			if let .Some(idx) = builtAll.sql.IndexOf(marker) {
 				let tailBytes = builtAll.sql.Bytes()[idx..builtAll.sql.Len()]
@@ -381,6 +663,9 @@ def QueryWrapper {
 	/// Strictly rejects calls without any `WHERE` predicate (`.UnsafeQuery`) or without any `Set(...)` assignment.
 	pub fun BuildUpdate(self, dialect: db.DbDialect) -> sql_builder.BuiltSql ! OrmError {
 		try self.ValidateCommon()
+		if let .Some(le) = self.optLockErr {
+			return .Err(le)
+		}
 		if self.sets.Len() == 0 {
 			return .Err(OrmError.UnsafeQuery("UPDATE requires at least one Set(...) assignment"))
 		}
@@ -390,16 +675,34 @@ def QueryWrapper {
 		var ub = sql_builder.UpdateBuilder.New().Table(self.table)
 		var si: I64 = 0
 		for si < self.sets.Len() {
+			if self.optLockCol.Len() > 0 && IdentMatchesScopeCol(self.sets[si].column, self.optLockCol) {
+				return .Err(OrmError.UnsafeQuery("cannot manually overwrite optimistic lock column: " + self.sets[si].column))
+			}
 			ub = ub.Set(self.sets[si].column, self.sets[si].value)
 			si += 1
 		}
+		if self.optLockCol.Len() > 0 {
+			ub = ub.Set(self.optLockCol, sql_builder.SqlParam.Int(self.optLockExpected + 1))
+		}
+		if self.tenantCol.Len() > 0 {
+			if let .Some(tVal) = self.tenantVal {
+				ub = ub.WhereEq(self.tenantCol, tVal)
+			}
+		}
 		if self.softDeleteCol.Len() > 0 {
-			ub = ub.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+			if self.softDeleteIsNull {
+				ub = ub.Where(sql_builder.Cond.IsNull(self.softDeleteCol))
+			} else {
+				ub = ub.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+			}
 		}
 		var wi: I64 = 0
 		for wi < self.wheres.Len() {
 			ub = ub.Where(self.wheres[wi])
 			wi += 1
+		}
+		if self.optLockCol.Len() > 0 {
+			ub = ub.WhereEqInt(self.optLockCol, self.optLockExpected)
 		}
 		match ub.BuildWith(dialect.ToSqlBuilder(), self.SqlBuilderLimits()) {
 			.Ok(built) => .Ok(built)
@@ -416,8 +719,17 @@ def QueryWrapper {
 			return .Err(OrmError.UnsafeQuery("DELETE without WHERE is forbidden"))
 		}
 		var del = sql_builder.DeleteBuilder.New().From(self.table)
+		if self.tenantCol.Len() > 0 {
+			if let .Some(tVal) = self.tenantVal {
+				del = del.WhereEq(self.tenantCol, tVal)
+			}
+		}
 		if self.softDeleteCol.Len() > 0 {
-			del = del.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+			if self.softDeleteIsNull {
+				del = del.Where(sql_builder.Cond.IsNull(self.softDeleteCol))
+			} else {
+				del = del.WhereEqInt(self.softDeleteCol, self.softDeleteActiveVal)
+			}
 		}
 		var wi: I64 = 0
 		for wi < self.wheres.Len() {
@@ -441,5 +753,21 @@ def QueryWrapper {
 	) -> sql_builder.BuiltSql ! OrmError {
 		try CheckIdent(col)
 		self.SetInt(col, deletedVal).BuildUpdate(dialect)
+	}
+
+	/// Renders a parameterized timestamp soft-delete `UPDATE` statement setting `col = deletedAt`
+	/// while automatically scoping to active rows (`col IS NULL`) if not already scoped.
+	pub fun BuildSoftDeleteAt(
+		self,
+		dialect: db.DbDialect,
+		col: String,
+		deletedAt: sql_builder.SqlParam,
+	) -> sql_builder.BuiltSql ! OrmError {
+		try CheckIdent(col)
+		var w = self
+		if w.softDeleteCol.Len() == 0 {
+			w = w.WithSoftDeleteNull(col)
+		}
+		w.Set(col, deletedAt).BuildUpdate(dialect)
 	}
 }

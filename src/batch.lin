@@ -1,0 +1,187 @@
+//! Bounded, transactional batch INSERT and batch UPDATE chunking helpers with fail-closed validation.
+
+import db
+import sql_builder
+
+/// Builds chunked parameterized `INSERT` statements of at most `batchSize` rows each.
+///
+/// Handles boundary sizes cleanly (`0` -> 0 statements, `1` -> 1 statement, `batchSize` -> 1 statement,
+/// `batchSize + 1` -> 2 statements). Fails closed on `batchSize <= 0`, invalid table/column identifiers,
+/// ragged row widths, or parameter budget overflow (`batchSize * columns.Len() > limits.maxParams`).
+pub fun BatchInsertBuild(
+	table: String,
+	columns: List[String],
+	rows: List[List[sql_builder.SqlParam]],
+	batchSize: I64,
+	dialect: db.DbDialect,
+	limits: OrmLimits,
+) -> List[sql_builder.BuiltSql] ! OrmError {
+	try limits.Validate()
+	if batchSize <= 0 {
+		return .Err(OrmError.UnsafeQuery("batchSize must be positive"))
+	}
+	try CheckIdent(table)
+	let colCount = columns.Len()
+	if colCount == 0 {
+		return .Err(OrmError.UnsafeQuery("batch INSERT requires at least one column"))
+	}
+	if colCount > limits.maxColumns {
+		return .Err(OrmError.LimitExceeded("batch INSERT column count exceeds maxColumns"))
+	}
+	var ci: I64 = 0
+	for ci < colCount {
+		try CheckIdent(columns[ci])
+		ci += 1
+	}
+
+	let totalRows = rows.Len()
+	if totalRows == 0 {
+		return .Ok([])
+	}
+
+	var ri: I64 = 0
+	for ri < totalRows {
+		if rows[ri].Len() != colCount {
+			return .Err(OrmError.UnsafeQuery("batch INSERT row width mismatch at row " + ri.ToString()))
+		}
+		ri += 1
+	}
+
+	let maxRowsPerChunk = limits.maxParams / colCount
+	if maxRowsPerChunk <= 0 || batchSize > maxRowsPerChunk {
+		return .Err(OrmError.LimitExceeded("batch INSERT chunk parameters exceed maxParams"))
+	}
+
+	let chunkCount = (totalRows + batchSize - 1) / batchSize
+	let out = List[sql_builder.BuiltSql].WithCapacity(chunkCount)
+	let sbDialect = dialect.ToSqlBuilder()
+	var sqlLimits = sql_builder.SqlLimits.Default()
+	sqlLimits.maxParams = limits.maxParams
+	sqlLimits.maxColumns = limits.maxColumns
+
+	var start: I64 = 0
+	for start < totalRows {
+		var end = start + batchSize
+		if end > totalRows {
+			end = totalRows
+		}
+		let chunkRows = List[List[sql_builder.SqlParam]].WithCapacity(end - start)
+		var j = start
+		for j < end {
+			chunkRows.Push(rows[j])
+			j += 1
+		}
+		let built = match sql_builder.InsertBuilder
+			.New()
+			.Into(table)
+			.Columns(columns)
+			.Values(chunkRows)
+			.BuildWith(sbDialect, sqlLimits) {
+			.Ok(b) => b
+			.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
+		}
+		out.Push(built)
+		start = end
+	}
+	.Ok(out)
+}
+
+/// Executes a chunked batch `INSERT` atomically inside a single `session.WithTx` transaction.
+///
+/// Returns total `rowsAffected` (`0` with zero DB calls when `rows` is empty).
+pub fun BatchInsertExec(
+	session: OrmSession,
+	table: String,
+	columns: List[String],
+	rows: List[List[sql_builder.SqlParam]],
+	batchSize: I64,
+) -> I64 ! OrmError {
+	let chunks = try BatchInsertBuild(table, columns, rows, batchSize, session.Dialect(), session.Limits())
+	if chunks.Len() == 0 {
+		return .Ok(0)
+	}
+	let affectedBox = box 0
+	try session.WithTx { tx =>
+		var i: I64 = 0
+		for i < chunks.Len() {
+			let res = try tx.ExecBuilt(chunks[i])
+			*affectedBox += res.rowsAffected
+			i += 1
+		}
+		.Ok(.())
+	}
+	.Ok(*affectedBox)
+}
+
+/// Validates and compiles a list of `QueryWrapper` updates into chunks of at most `batchSize` statements.
+///
+/// Fails closed if `batchSize <= 0` or if ANY wrapper fails validation (e.g. missing `WHERE`,
+/// SQL injection identifier, or tenant/optimistic-lock violation).
+pub fun BatchUpdateBuild(
+	wrappers: List[QueryWrapper],
+	batchSize: I64,
+	dialect: db.DbDialect,
+	limits: OrmLimits,
+) -> List[List[sql_builder.BuiltSql]] ! OrmError {
+	try limits.Validate()
+	if batchSize <= 0 {
+		return .Err(OrmError.UnsafeQuery("batchSize must be positive"))
+	}
+	let total = wrappers.Len()
+	if total == 0 {
+		return .Ok([])
+	}
+	let chunkCount = (total + batchSize - 1) / batchSize
+	let chunks = List[List[sql_builder.BuiltSql]].WithCapacity(chunkCount)
+	var start: I64 = 0
+	for start < total {
+		var end = start + batchSize
+		if end > total {
+			end = total
+		}
+		let chunk = List[sql_builder.BuiltSql].WithCapacity(end - start)
+		var j = start
+		for j < end {
+			let built = try wrappers[j].WithLimits(limits).BuildUpdate(dialect)
+			chunk.Push(built)
+			j += 1
+		}
+		chunks.Push(chunk)
+		start = end
+	}
+	.Ok(chunks)
+}
+
+/// Executes chunked `QueryWrapper` updates atomically inside `session.WithTx`, enforcing
+/// any active session tenant scope on every wrapper before opening a transaction.
+pub fun BatchUpdateExec(session: OrmSession, wrappers: List[QueryWrapper], batchSize: I64) -> I64 ! OrmError {
+	if batchSize <= 0 {
+		return .Err(OrmError.UnsafeQuery("batchSize must be positive"))
+	}
+	if wrappers.Len() == 0 {
+		return .Ok(0)
+	}
+	let scoped = List[QueryWrapper].WithCapacity(wrappers.Len())
+	var i: I64 = 0
+	for i < wrappers.Len() {
+		scoped.Push(ApplyTenantScope(wrappers[i], session.tenantCol, session.tenantVal))
+		i += 1
+	}
+	let chunks = try BatchUpdateBuild(scoped, batchSize, session.Dialect(), session.Limits())
+	let affectedBox = box 0
+	try session.WithTx { tx =>
+		var ci: I64 = 0
+		for ci < chunks.Len() {
+			let chunk = chunks[ci]
+			var j: I64 = 0
+			for j < chunk.Len() {
+				let res = try tx.ExecBuilt(chunk[j])
+				*affectedBox += res.rowsAffected
+				j += 1
+			}
+			ci += 1
+		}
+		.Ok(.())
+	}
+	.Ok(*affectedBox)
+}
