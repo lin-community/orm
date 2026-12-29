@@ -1,0 +1,348 @@
+@file:When(BuildTarget.IS_TEST)
+
+import db
+import sql_builder
+import std.sync
+import std.testing
+
+struct TestUser {
+	id: I64
+	name: String
+}
+
+struct TestOrder {
+	id: I64
+	userId: I64
+	totalCents: I64
+}
+
+fun MakeOrderResult(rows: List[List[db.DbValue]]) -> db.QueryResult {
+	let cols = [
+		db.ColumnMeta.New("id", "BIGINT"),
+		db.ColumnMeta.New("user_id", "BIGINT"),
+		db.ColumnMeta.New("total_cents", "BIGINT"),
+	]
+	let outRows: List[db.Row] = []
+	for vals in rows {
+		outRows.Push(db.Row.New(cols, vals))
+	}
+	db.QueryResult{ columns: cols; rows: outRows; rowsAffected: 0 }
+}
+
+fun MakeUserResult(rows: List[List[db.DbValue]]) -> db.QueryResult {
+	let cols = [db.ColumnMeta.New("id", "BIGINT"), db.ColumnMeta.New("name", "TEXT")]
+	let outRows: List[db.Row] = []
+	for vals in rows {
+		outRows.Push(db.Row.New(cols, vals))
+	}
+	db.QueryResult{ columns: cols; rows: outRows; rowsAffected: 0 }
+}
+
+fun MakeAppliedMigrationResult(applied: List[sql_builder.AppliedMigration]) -> db.QueryResult {
+	let cols = [
+		db.ColumnMeta.New("version", "BIGINT"),
+		db.ColumnMeta.New("name", "TEXT"),
+		db.ColumnMeta.New("checksum", "TEXT"),
+	]
+	let outRows: List[db.Row] = []
+	for a in applied {
+		outRows.Push(db.Row.New(cols, [db.DbValue.Int(a.version), db.DbValue.Text(a.name), db.DbValue.Text(a.checksum)]))
+	}
+	db.QueryResult{ columns: cols; rows: outRows; rowsAffected: 0 }
+}
+
+@Test
+fun TestOrmSessionPoolStatsTxRollbackAndConcurrency(t: ^testing.Test) {
+	let driver = db.MockDriver.New(.Postgres)
+	let pool = match db.ConnectionPool.New(=> driver.Acquire(), db.PoolConfig{ maxOpen: 4; maxIdle: 4 }) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("ConnectionPool.New failed: " + e.ToString())
+			return
+		}
+	}
+	let session = OrmSession.FromPool(.Postgres, "mock-pg", pool)
+	defer {
+		session.Close()
+	}
+
+	match session.PoolStats() {
+		.Some(st) => t.Equal(st.inUse, 0)
+		.None => t.Fail("expected PoolStats from pooled OrmSession")
+	}
+
+	// Successful transaction commits cleanly.
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	match session.WithTx(tx => {
+		let w = QueryWrapper.New("users").SetText("name", "Alice").EqInt("id", 1)
+		let res = try tx.ExecUpdate(w)
+		try CheckOptimisticLock(res, "User")
+		.Ok(.())
+	}) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WithTx commit failed: " + e.ToString())
+	}
+
+	// Failing transaction rolls back and preserves exact OrmErrorKind (.OptimisticLockConflict).
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 })
+	match session.WithTx(tx => {
+		let w = QueryWrapper.New("users").SetText("name", "Bob").EqInt("id", 99)
+		let res = try tx.ExecUpdate(w)
+		try CheckOptimisticLock(res, "User")
+		.Ok(.())
+	}) {
+		.Ok(_) => t.Fail("expected OptimisticLockConflict rollback")
+		.Err(e) => t.Assert(e.kind == .OptimisticLockConflict)
+	}
+
+	// Concurrent multi-goroutine pool queries (verified under --race).
+	let wg = sync.WaitGroup.New()
+	wg.Add(4)
+	let tasks: List[Task[Bool]] = []
+	var g: I64 = 0
+	for g < 4 {
+		tasks.Push(spawn {
+			defer {
+				wg.Done()
+			}
+			var k: I64 = 0
+			for k < 10 {
+				let w = QueryWrapper.New("users").Select(["id", "name"]).EqInt("id", k)
+				match session.QueryWrapperRows(w) {
+					.Ok(_) => {}
+					.Err(_) => return false
+				}
+				k += 1
+			}
+			true
+		})
+		g += 1
+	}
+	wg.Wait()
+	for task in tasks {
+		t.Assert(task.Join())
+	}
+}
+
+@Test
+fun TestPreloadHasManyAndBelongsToZeroNPlusOne(t: ^testing.Test) {
+	let driver = db.MockDriver.New(.Postgres)
+	let session = OrmSession.FromDatabase(driver.Database())
+
+	// 1. PreloadHasMany: 3 users (including user 3 with 0 orders, and duplicate user 1) -> EXACTLY 1 SQL query!
+	let parents = [
+		TestUser{ id: 1; name: "Alice" },
+		TestUser{ id: 2; name: "Bob" },
+		TestUser{ id: 3; name: "Carol" },
+		TestUser{ id: 1; name: "Alice-dup" },
+	]
+	driver.PushResult(MakeOrderResult([
+		[db.DbValue.Int(101), db.DbValue.Int(1), db.DbValue.Int(500)],
+		[db.DbValue.Int(102), db.DbValue.Int(2), db.DbValue.Int(900)],
+		[db.DbValue.Int(103), db.DbValue.Int(1), db.DbValue.Int(1200)],
+	]))
+
+	let decodeOrder: (db.Row) -> TestOrder ! OrmError = (row) => {
+		let id = match row.GetInt("id") {
+			.Ok(v) => v
+			.Err(e) => return .Err(OrmError.FromDb(e))
+		}
+		let uid = match row.GetInt("user_id") {
+			.Ok(v) => v
+			.Err(e) => return .Err(OrmError.FromDb(e))
+		}
+		let cents = match row.GetInt("total_cents") {
+			.Ok(v) => v
+			.Err(e) => return .Err(OrmError.FromDb(e))
+		}
+		.Ok(TestOrder{ id: id; userId: uid; totalCents: cents })
+	}
+
+	let ordersByUser = match PreloadHasMany[TestUser, TestOrder](
+		session,
+		parents,
+		u => u.id,
+		"orders",
+		"user_id",
+		["id", "user_id", "total_cents"],
+		decodeOrder,
+		o => o.userId,
+	) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("PreloadHasMany failed: " + e.ToString())
+			return
+		}
+	}
+	// Verify zero N+1: exactly 1 query with 3 deduplicated parameters!
+	t.Equal(driver.RecordedSqls().Len(), 1)
+	t.Equal(driver.RecordedParams()[0].Len(), 3)
+	t.Equal((ordersByUser.Get(1) ?? []).Len(), 2)
+	t.Equal((ordersByUser.Get(2) ?? []).Len(), 1)
+	t.Equal((ordersByUser.Get(3) ?? []).Len(), 0)
+
+	// 2. PreloadBelongsTo: 3 orders referencing 2 unique users -> EXACTLY 1 SQL query!
+	driver.ClearHistory()
+	let orders = [
+		TestOrder{ id: 101; userId: 1; totalCents: 500 },
+		TestOrder{ id: 102; userId: 2; totalCents: 900 },
+		TestOrder{ id: 103; userId: 1; totalCents: 1200 },
+	]
+	driver.PushResult(MakeUserResult([[db.DbValue.Int(1), db.DbValue.Text("Alice")], [db.DbValue.Int(2), db.DbValue.Text("Bob")]]))
+
+	let decodeUser: (db.Row) -> TestUser ! OrmError = (row) => {
+		let id = match row.GetInt("id") {
+			.Ok(v) => v
+			.Err(e) => return .Err(OrmError.FromDb(e))
+		}
+		let name = match row.GetStr("name") {
+			.Ok(s) => s
+			.Err(e) => return .Err(OrmError.FromDb(e))
+		}
+		.Ok(TestUser{ id: id; name: name })
+	}
+
+	let usersById = match PreloadBelongsTo[TestOrder, TestUser](
+		session,
+		orders,
+		o => o.userId,
+		"users",
+		"id",
+		["id", "name"],
+		decodeUser,
+		u => u.id,
+	) {
+		.Ok(m) => m
+		.Err(e) => {
+			t.Fail("PreloadBelongsTo failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(driver.RecordedSqls().Len(), 1)
+	t.Equal(driver.RecordedParams()[0].Len(), 2)
+	t.Equal(
+		match usersById.Get(1) {
+			.Some(u) => u.name
+			.None => ""
+		},
+		"Alice",
+	)
+	t.Equal(
+		match usersById.Get(2) {
+			.Some(u) => u.name
+			.None => ""
+		},
+		"Bob",
+	)
+
+	// 3. Empty input issues 0 queries; unsafe SQL identifier rejected.
+	driver.ClearHistory()
+	let emptyParents: List[TestUser] = []
+	let emptyMap = match PreloadHasMany[TestUser, TestOrder](
+		session,
+		emptyParents,
+		u => u.id,
+		"orders",
+		"user_id",
+		["id"],
+		decodeOrder,
+		o => o.userId,
+	) {
+		.Ok(m) => m
+		.Err(_) => return
+	}
+	t.Equal(emptyMap.Len(), 0)
+	t.Equal(driver.RecordedSqls().Len(), 0)
+
+	match PreloadHasMany[TestUser, TestOrder](
+		session,
+		parents,
+		u => u.id,
+		"orders; DROP TABLE users",
+		"user_id",
+		["id"],
+		decodeOrder,
+		o => o.userId,
+	) {
+		.Ok(_) => t.Fail("expected UnsafeQuery for SQL injection in table name")
+		.Err(e) => t.Assert(e.kind == .UnsafeQuery)
+	}
+}
+
+@Test
+fun TestL2SchemaMigratorUpDownAndChecksumTamper(t: ^testing.Test) {
+	let driver = db.MockDriver.New(.Postgres)
+	let session = OrmSession.FromDatabase(driver.Database())
+	let migrator = SchemaMigrator.New(session)
+
+	let m1 = sql_builder.Migration.New(
+		1,
+		"create_users",
+		"CREATE TABLE users (id BIGINT PRIMARY KEY)",
+		"DROP TABLE users",
+	)
+	let m2 = sql_builder.Migration.New(
+		2,
+		"create_orders",
+		"CREATE TABLE orders (id BIGINT PRIMARY KEY, user_id BIGINT)",
+		"DROP TABLE orders",
+	)
+	let migrations = [m1, m2]
+
+	// 1. MigrateUp applies both pending migrations: EnsureTable -> ListApplied(empty) -> m1(up + insert) -> m2(up + insert).
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 }) // EnsureTable
+	driver.PushResult(MakeAppliedMigrationResult([])) // ListApplied
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 }) // m1 upSql
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 }) // m1 insert
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 }) // m2 upSql
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 }) // m2 insert
+
+	let upRes = match migrator.MigrateUp(migrations) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("MigrateUp failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(upRes.appliedVersions.Len(), 2)
+	t.Equal(upRes.appliedVersions[0], 1)
+	t.Equal(upRes.appliedVersions[1], 2)
+	t.Equal(upRes.totalApplied, 2)
+
+	// 2. Tampered checksum on already-applied migration 1 MUST fail before running SQL!
+	let tampered = [
+		sql_builder.AppliedMigration.New(
+			1,
+			"create_users",
+			"0000000000000000000000000000000000000000000000000000000000000000",
+		),
+	]
+	driver.PushResult(MakeAppliedMigrationResult(tampered))
+	match migrator.PlanPending(migrations) {
+		.Ok(_) => t.Fail("expected checksum mismatch error on tampered migration")
+		.Err(e) => t.Assert(e.ToString().Contains("checksum") || e.ToString().Contains("mismatch") || e.kind == .InvalidSqlTemplate)
+	}
+
+	// 3. RollbackSteps(1) rolls back version 2 cleanly inside a transaction.
+	let bothApplied = [sql_builder.AppliedMigration.For(m1), sql_builder.AppliedMigration.For(m2)]
+	driver.PushResult(MakeAppliedMigrationResult(bothApplied))
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 }) // m2 downSql
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 }) // m2 delete
+
+	let downRes = match migrator.RollbackSteps(migrations, 1) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("RollbackSteps failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(downRes.rolledBackVersions.Len(), 1)
+	t.Equal(downRes.rolledBackVersions[0], 2)
+	t.Equal(downRes.totalApplied, 1)
+
+	// Custom table name validation rejects SQL injection.
+	match SchemaMigrator.WithTable(session, "bad;table") {
+		.Ok(_) => t.Fail("expected error for invalid migration table name")
+		.Err(_) => {}
+	}
+}

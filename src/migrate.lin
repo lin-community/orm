@@ -1,0 +1,192 @@
+//! Strictly L2 schema DDL migration planner & runner over `db.Database` and `sql_builder`
+//! with SHA-256 checksum tamper verification and transactional up/down execution.
+
+import db
+import sql_builder
+
+/// Default schema version tracking table name.
+pub const DEFAULT_MIGRATIONS_TABLE: String = "schema_migrations"
+
+/// Summary returned by `SchemaMigrator.MigrateUp` and `SchemaMigrator.RollbackSteps`.
+pub struct SchemaMigrationResult {
+	pub appliedVersions: List[I64] = []
+	pub rolledBackVersions: List[I64] = []
+	pub totalApplied: I64 = 0
+}
+
+/// L2 schema migration runner coordinating `sql_builder` checksum planning with `OrmSession` transactions.
+pub struct SchemaMigrator {
+	session: OrmSession
+	tableName: String
+}
+
+fun TableDdlFor(tableName: String, dialect: sql_builder.Dialect) -> String {
+	if tableName == DEFAULT_MIGRATIONS_TABLE {
+		return sql_builder.MigrationsTableDdl(dialect)
+	}
+	match dialect {
+		.Postgres => "CREATE TABLE IF NOT EXISTS \"" + tableName +
+			"\" (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+		.Mysql => "CREATE TABLE IF NOT EXISTS `" + tableName +
+			"` (version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(64) NOT NULL, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+		.Sqlite => "CREATE TABLE IF NOT EXISTS \"" + tableName +
+			"\" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+	}
+}
+
+def SchemaMigrator {
+	/// Creates a `SchemaMigrator` using the default `schema_migrations` tracking table.
+	pub fun New(session: OrmSession) -> SchemaMigrator {
+		SchemaMigrator{ session: session; tableName: DEFAULT_MIGRATIONS_TABLE }
+	}
+
+	/// Creates a `SchemaMigrator` using a validated custom tracking table name.
+	pub fun WithTable(session: OrmSession, tableName: String) -> SchemaMigrator ! OrmError {
+		try CheckSimpleIdent(tableName, "migrations table")
+		.Ok(SchemaMigrator{ session: session; tableName: tableName })
+	}
+
+	/// Returns the configured tracking table name.
+	pub fun TableName(self) -> String {
+		self.tableName
+	}
+
+	/// Creates the migrations tracking table if it does not already exist.
+	pub fun EnsureTable(self) -> Unit ! OrmError {
+		let ddl = TableDdlFor(self.tableName, self.session.Dialect().ToSqlBuilder())
+		_ = try self.session.Exec(ddl, [])
+		.Ok(.())
+	}
+
+	/// Reads all applied migration rows (`version`, `name`, `checksum`) ordered by `version ASC`.
+	pub fun ListApplied(self) -> List[sql_builder.AppliedMigration] ! OrmError {
+		let dialect = self.session.Dialect().ToSqlBuilder()
+		let built = match sql_builder.SelectBuilder
+			.New()
+			.From(self.tableName)
+			.Columns(["version", "name", "checksum"])
+			.OrderByAsc("version")
+			.Build(dialect) {
+			.Ok(b) => b
+			.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
+		}
+		let res = try self.session.QueryBuilt(built)
+		let applied = List[sql_builder.AppliedMigration].WithCapacity(res.rows.Len())
+		var i: I64 = 0
+		for i < res.rows.Len() {
+			let row = res.rows[i]
+			let ver = match row.GetInt("version") {
+				.Ok(v) => v
+				.Err(e) => return .Err(OrmError.FromDb(e))
+			}
+			let name = match row.GetStr("name") {
+				.Ok(s) => s
+				.Err(e) => return .Err(OrmError.FromDb(e))
+			}
+			let checksum = match row.GetStr("checksum") {
+				.Ok(s) => s
+				.Err(e) => return .Err(OrmError.FromDb(e))
+			}
+			applied.Push(sql_builder.AppliedMigration.New(ver, name, checksum))
+			i += 1
+		}
+		.Ok(applied)
+	}
+
+	/// Computes the pending forward migrations while verifying SHA-256 checksums of all applied versions.
+	pub fun PlanPending(self, migrations: List[sql_builder.Migration]) -> List[sql_builder.Migration] ! OrmError {
+		let applied = try self.ListApplied()
+		match sql_builder.PlanUp(migrations, applied) {
+			.Ok(plan) => .Ok(plan)
+			.Err(e) => .Err(OrmError.FromSqlBuilder(e))
+		}
+	}
+
+	/// Ensures the tracking table exists, verifies applied checksums, and applies all pending migrations
+	/// transactionally (rolling back cleanly if any migration fails).
+	pub fun MigrateUp(self, migrations: List[sql_builder.Migration]) -> SchemaMigrationResult ! OrmError {
+		try self.EnsureTable()
+		let applied = try self.ListApplied()
+		let pending = match sql_builder.PlanUp(migrations, applied) {
+			.Ok(plan) => plan
+			.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
+		}
+		let dialect = self.session.Dialect().ToSqlBuilder()
+		let appliedVersions: List[I64] = List[I64].WithCapacity(pending.Len())
+
+		var i: I64 = 0
+		for i < pending.Len() {
+			let mig = pending[i]
+			let insertBuilt = match sql_builder.InsertBuilder
+				.New()
+				.Into(self.tableName)
+				.Columns(["version", "name", "checksum"])
+				.Value([
+					sql_builder.SqlParam.Int(mig.version),
+					sql_builder.SqlParam.Text(mig.name),
+					sql_builder.SqlParam.Text(mig.Checksum()),
+				])
+				.Build(dialect) {
+				.Ok(b) => b
+				.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
+			}
+			try self.session.WithTx { tx =>
+				_ = try tx.Exec(mig.upSql, [])
+				_ = try tx.ExecBuilt(insertBuilt)
+				.Ok(.())
+			}
+			appliedVersions.Push(mig.version)
+			i += 1
+		}
+
+		.Ok(SchemaMigrationResult{
+			appliedVersions: appliedVersions
+			rolledBackVersions: []
+			totalApplied: applied.Len() + appliedVersions.Len()
+		})
+	}
+
+	/// Rolls back up to `steps` most recently applied migrations in reverse order inside transactions.
+	pub fun RollbackSteps(
+		self,
+		migrations: List[sql_builder.Migration],
+		steps: I64,
+	) -> SchemaMigrationResult ! OrmError {
+		if steps <= 0 {
+			return .Err(OrmError.UnsafeQuery("rollback steps must be > 0"))
+		}
+		let applied = try self.ListApplied()
+		let toRollback = match sql_builder.PlanDown(migrations, applied, steps) {
+			.Ok(plan) => plan
+			.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
+		}
+		let dialect = self.session.Dialect().ToSqlBuilder()
+		let rolledBack: List[I64] = List[I64].WithCapacity(toRollback.Len())
+
+		var i: I64 = 0
+		for i < toRollback.Len() {
+			let mig = toRollback[i]
+			let delBuilt = match sql_builder.DeleteBuilder
+				.New()
+				.From(self.tableName)
+				.Where(sql_builder.Cond.EqInt("version", mig.version))
+				.Build(dialect) {
+				.Ok(b) => b
+				.Err(e) => return .Err(OrmError.FromSqlBuilder(e))
+			}
+			try self.session.WithTx { tx =>
+				_ = try tx.Exec(mig.downSql, [])
+				_ = try tx.ExecBuilt(delBuilt)
+				.Ok(.())
+			}
+			rolledBack.Push(mig.version)
+			i += 1
+		}
+
+		.Ok(SchemaMigrationResult{
+			appliedVersions: []
+			rolledBackVersions: rolledBack
+			totalApplied: applied.Len() - rolledBack.Len()
+		})
+	}
+}

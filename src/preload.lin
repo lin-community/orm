@@ -1,0 +1,275 @@
+//! N+1-free `HasMany` and `BelongsTo` batch eager preloading using single parameterized `IN (...)` queries.
+
+import db
+import sql_builder
+
+fun BuildPreloadQueryInt(
+	table: String,
+	keyCol: String,
+	columns: List[String],
+	uniqueKeys: List[I64],
+	dialect: sql_builder.Dialect,
+	limits: OrmLimits,
+) -> sql_builder.BuiltSql ! OrmError {
+	try limits.Validate()
+	try CheckIdent(table)
+	try CheckIdent(keyCol)
+	if uniqueKeys.Len() > limits.maxParams {
+		return .Err(OrmError.LimitExceeded("preload batch key count exceeds maxParams"))
+	}
+	if columns.Len() > limits.maxColumns {
+		return .Err(OrmError.LimitExceeded("preload column count exceeds maxColumns"))
+	}
+	for col in columns {
+		try CheckIdent(col)
+	}
+	var sel = sql_builder.SelectBuilder.New().From(table)
+	if columns.Len() > 0 {
+		sel = sel.Columns(columns)
+	}
+	sel = sel.Where(sql_builder.Cond.InInts(keyCol, uniqueKeys))
+	var sqlLimits = sql_builder.SqlLimits.Default()
+	sqlLimits.maxParams = limits.maxParams
+	match sel.BuildWith(dialect, sqlLimits) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(OrmError.FromSqlBuilder(e))
+	}
+}
+
+fun BuildPreloadQueryStr(
+	table: String,
+	keyCol: String,
+	columns: List[String],
+	uniqueKeys: List[String],
+	dialect: sql_builder.Dialect,
+	limits: OrmLimits,
+) -> sql_builder.BuiltSql ! OrmError {
+	try limits.Validate()
+	try CheckIdent(table)
+	try CheckIdent(keyCol)
+	if uniqueKeys.Len() > limits.maxParams {
+		return .Err(OrmError.LimitExceeded("preload batch key count exceeds maxParams"))
+	}
+	if columns.Len() > limits.maxColumns {
+		return .Err(OrmError.LimitExceeded("preload column count exceeds maxColumns"))
+	}
+	for col in columns {
+		try CheckIdent(col)
+	}
+	var sel = sql_builder.SelectBuilder.New().From(table)
+	if columns.Len() > 0 {
+		sel = sel.Columns(columns)
+	}
+	sel = sel.Where(sql_builder.Cond.InStrings(keyCol, uniqueKeys))
+	var sqlLimits = sql_builder.SqlLimits.Default()
+	sqlLimits.maxParams = limits.maxParams
+	match sel.BuildWith(dialect, sqlLimits) {
+		.Ok(b) => .Ok(b)
+		.Err(e) => .Err(OrmError.FromSqlBuilder(e))
+	}
+}
+
+/// Eagerly preloads `HasMany` children for `parents` via a **single parameterized `IN (...)` batch query**
+/// (zero N+1 queries) and groups them by integer parent primary key / child foreign key.
+///
+/// Every parent key in `parents` is guaranteed to appear in the returned map (with an empty list if it has no children).
+pub fun PreloadHasMany[P, C](
+	session: OrmSession,
+	parents: List[P],
+	parentKey: (P) -> I64,
+	childTable: String,
+	childFkCol: String,
+	columns: List[String],
+	decodeChild: (db.Row) -> C ! OrmError,
+	childFk: (C) -> I64,
+) -> Map[I64, List[C]] ! OrmError {
+	let grouped: Map[I64, List[C]] = Map[I64, List[C]].WithCapacity(parents.Len())
+	if parents.Len() == 0 {
+		return .Ok(grouped)
+	}
+	let uniqueKeys: List[I64] = List[I64].WithCapacity(parents.Len())
+	var i: I64 = 0
+	for i < parents.Len() {
+		let k = parentKey(parents[i])
+		if !grouped.Has(k) {
+			let empty: List[C] = []
+			grouped.Set(k, empty)
+			uniqueKeys.Push(k)
+		}
+		i += 1
+	}
+
+	let built = try BuildPreloadQueryInt(
+		childTable,
+		childFkCol,
+		columns,
+		uniqueKeys,
+		session.Dialect().ToSqlBuilder(),
+		session.Limits(),
+	)
+	let res = try session.QueryBuilt(built)
+	var ri: I64 = 0
+	for ri < res.rows.Len() {
+		let child = try decodeChild(res.rows[ri])
+		let fk = childFk(child)
+		match grouped.Get(fk) {
+			.Some(bucket) => {
+				bucket.Push(child)
+				grouped.Set(fk, bucket)
+			}
+			.None => {
+				grouped.Set(fk, [child])
+			}
+		}
+		ri += 1
+	}
+	.Ok(grouped)
+}
+
+/// String-key variant of `PreloadHasMany` executing a single parameterized `IN (...)` batch query.
+pub fun PreloadHasManyStr[P, C](
+	session: OrmSession,
+	parents: List[P],
+	parentKey: (P) -> String,
+	childTable: String,
+	childFkCol: String,
+	columns: List[String],
+	decodeChild: (db.Row) -> C ! OrmError,
+	childFk: (C) -> String,
+) -> Map[String, List[C]] ! OrmError {
+	let grouped: Map[String, List[C]] = Map[String, List[C]].WithCapacity(parents.Len())
+	if parents.Len() == 0 {
+		return .Ok(grouped)
+	}
+	let uniqueKeys: List[String] = List[String].WithCapacity(parents.Len())
+	var i: I64 = 0
+	for i < parents.Len() {
+		let k = parentKey(parents[i])
+		if !grouped.Has(k) {
+			let empty: List[C] = []
+			grouped.Set(k, empty)
+			uniqueKeys.Push(k)
+		}
+		i += 1
+	}
+
+	let built = try BuildPreloadQueryStr(
+		childTable,
+		childFkCol,
+		columns,
+		uniqueKeys,
+		session.Dialect().ToSqlBuilder(),
+		session.Limits(),
+	)
+	let res = try session.QueryBuilt(built)
+	var ri: I64 = 0
+	for ri < res.rows.Len() {
+		let child = try decodeChild(res.rows[ri])
+		let fk = childFk(child)
+		match grouped.Get(fk) {
+			.Some(bucket) => {
+				bucket.Push(child)
+				grouped.Set(fk, bucket)
+			}
+			.None => {
+				grouped.Set(fk, [child])
+			}
+		}
+		ri += 1
+	}
+	.Ok(grouped)
+}
+
+/// Eagerly preloads `BelongsTo` parent entities for `children` via a **single parameterized `IN (...)` batch query**
+/// (zero N+1 queries), deduplicating foreign keys before querying `parentTable`.
+pub fun PreloadBelongsTo[C, P](
+	session: OrmSession,
+	children: List[C],
+	childFk: (C) -> I64,
+	parentTable: String,
+	parentPkCol: String,
+	columns: List[String],
+	decodeParent: (db.Row) -> P ! OrmError,
+	parentPk: (P) -> I64,
+) -> Map[I64, P] ! OrmError {
+	let byId: Map[I64, P] = [:]
+	if children.Len() == 0 {
+		return .Ok(byId)
+	}
+	let seen: Map[I64, Bool] = Map[I64, Bool].WithCapacity(children.Len())
+	let uniqueKeys: List[I64] = List[I64].WithCapacity(children.Len())
+	var i: I64 = 0
+	for i < children.Len() {
+		let fk = childFk(children[i])
+		if !seen.Has(fk) {
+			seen.Set(fk, true)
+			uniqueKeys.Push(fk)
+		}
+		i += 1
+	}
+
+	let built = try BuildPreloadQueryInt(
+		parentTable,
+		parentPkCol,
+		columns,
+		uniqueKeys,
+		session.Dialect().ToSqlBuilder(),
+		session.Limits(),
+	)
+	let res = try session.QueryBuilt(built)
+	var ri: I64 = 0
+	for ri < res.rows.Len() {
+		let parent = try decodeParent(res.rows[ri])
+		byId.Set(parentPk(parent), parent)
+		ri += 1
+	}
+	.Ok(byId)
+}
+
+/// String-key variant of `PreloadBelongsTo` executing a single parameterized `IN (...)` batch query.
+pub fun PreloadBelongsToStr[C, P](
+	session: OrmSession,
+	children: List[C],
+	childFk: (C) -> String,
+	parentTable: String,
+	parentPkCol: String,
+	columns: List[String],
+	decodeParent: (db.Row) -> P ! OrmError,
+	parentPk: (P) -> String,
+) -> Map[String, P] ! OrmError {
+	let byId: Map[String, P] = [:]
+	if children.Len() == 0 {
+		return .Ok(byId)
+	}
+	let seen: Map[String, Bool] = Map[String, Bool].WithCapacity(children.Len())
+	let uniqueKeys: List[String] = List[String].WithCapacity(children.Len())
+	var i: I64 = 0
+	for i < children.Len() {
+		let fk = childFk(children[i])
+		if fk.Len() > 0 && !seen.Has(fk) {
+			seen.Set(fk, true)
+			uniqueKeys.Push(fk)
+		}
+		i += 1
+	}
+	if uniqueKeys.Len() == 0 {
+		return .Ok(byId)
+	}
+
+	let built = try BuildPreloadQueryStr(
+		parentTable,
+		parentPkCol,
+		columns,
+		uniqueKeys,
+		session.Dialect().ToSqlBuilder(),
+		session.Limits(),
+	)
+	let res = try session.QueryBuilt(built)
+	var ri: I64 = 0
+	for ri < res.rows.Len() {
+		let parent = try decodeParent(res.rows[ri])
+		byId.Set(parentPk(parent), parent)
+		ri += 1
+	}
+	.Ok(byId)
+}

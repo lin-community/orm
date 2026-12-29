@@ -1,0 +1,207 @@
+//! First-class `db.ConnectionPool` and `db.Database` session & transaction integration for `orm`.
+
+import db
+import sql_builder
+
+/// Active ORM transaction handle backed by `db.Tx` with dialect-aware `QueryWrapper` execution.
+pub struct OrmTx {
+	tx: db.Tx
+	dialect: db.DbDialect
+	limits: OrmLimits
+}
+
+def OrmTx {
+	/// Returns the underlying `db.Tx`.
+	pub fun RawTx(self) -> db.Tx {
+		self.tx
+	}
+
+	/// Returns the SQL dialect bound to this transaction.
+	pub fun Dialect(self) -> db.DbDialect {
+		self.dialect
+	}
+
+	/// Executes a parameterized SQL query within this transaction.
+	pub fun Query(self, sql: String, params: List[db.DbValue]) -> db.QueryResult ! OrmError {
+		match self.tx.Query(sql, params) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(OrmError.FromDb(e))
+		}
+	}
+
+	/// Executes a parameterized SQL statement within this transaction.
+	pub fun Exec(self, sql: String, params: List[db.DbValue]) -> db.ExecResult ! OrmError {
+		match self.tx.Exec(sql, params) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(OrmError.FromDb(e))
+		}
+	}
+
+	/// Executes a `sql_builder.BuiltSql` query within this transaction.
+	pub fun QueryBuilt(self, built: sql_builder.BuiltSql) -> db.QueryResult ! OrmError {
+		match self.tx.QueryBuilt(built) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(OrmError.FromDb(e))
+		}
+	}
+
+	/// Executes a `sql_builder.BuiltSql` write statement within this transaction.
+	pub fun ExecBuilt(self, built: sql_builder.BuiltSql) -> db.ExecResult ! OrmError {
+		match self.tx.ExecBuilt(built) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(OrmError.FromDb(e))
+		}
+	}
+
+	/// Builds and executes a `QueryWrapper` `SELECT` query inside this transaction.
+	pub fun QueryWrapperRows(self, wrapper: QueryWrapper) -> db.QueryResult ! OrmError {
+		let built = try wrapper.WithLimits(self.limits).BuildSelect(self.dialect)
+		self.QueryBuilt(built)
+	}
+
+	/// Builds and executes a `QueryWrapper` `UPDATE` statement inside this transaction.
+	pub fun ExecUpdate(self, wrapper: QueryWrapper) -> db.ExecResult ! OrmError {
+		let built = try wrapper.WithLimits(self.limits).BuildUpdate(self.dialect)
+		self.ExecBuilt(built)
+	}
+
+	/// Builds and executes a `QueryWrapper` `DELETE` statement inside this transaction.
+	pub fun ExecDelete(self, wrapper: QueryWrapper) -> db.ExecResult ! OrmError {
+		let built = try wrapper.WithLimits(self.limits).BuildDelete(self.dialect)
+		self.ExecBuilt(built)
+	}
+}
+
+/// Shareable ORM session bound to a `db.Database` or `db.ConnectionPool`.
+pub struct OrmSession {
+	database: db.Database
+	limits: OrmLimits
+}
+
+def OrmSession {
+	/// Wraps an existing `db.Database` into an `OrmSession` with default `OrmLimits`.
+	pub fun FromDatabase(database: db.Database) -> OrmSession {
+		OrmSession{ database: database; limits: OrmLimits.Default() }
+	}
+
+	/// Wraps a `db.ConnectionPool` directly into an `OrmSession` with default limits.
+	pub fun FromPool(dialect: db.DbDialect, driverName: String, pool: db.ConnectionPool) -> OrmSession {
+		let database = db.Database.FromPool(dialect, driverName, pool, db.DbLimits.Default())
+		OrmSession{ database: database; limits: OrmLimits.Default() }
+	}
+
+	/// Wraps a `db.ConnectionPool` into an `OrmSession` enforcing custom `dbLimits` and `ormLimits`.
+	pub fun FromPoolWithLimits(
+		dialect: db.DbDialect,
+		driverName: String,
+		pool: db.ConnectionPool,
+		dbLimits: db.DbLimits,
+		ormLimits: OrmLimits,
+	) -> OrmSession ! OrmError {
+		try ormLimits.Validate()
+		if let .Err(e) = dbLimits.Validate() {
+			return .Err(OrmError.FromDb(e))
+		}
+		let database = db.Database.FromPool(dialect, driverName, pool, dbLimits)
+		.Ok(OrmSession{ database: database; limits: ormLimits })
+	}
+
+	/// Returns the underlying `db.Database`.
+	pub fun Database(self) -> db.Database {
+		self.database
+	}
+
+	/// Returns the configured SQL dialect.
+	pub fun Dialect(self) -> db.DbDialect {
+		self.database.Dialect()
+	}
+
+	/// Returns the active ORM safety limits.
+	pub fun Limits(self) -> OrmLimits {
+		self.limits
+	}
+
+	/// Passes through live `db.PoolStats` when backed by a `db.ConnectionPool`, or `.None` otherwise.
+	pub fun PoolStats(self) -> ?db.PoolStats {
+		self.database.PoolStats()
+	}
+
+	/// Executes a parameterized SQL query on the pool/database.
+	pub fun Query(self, sql: String, params: List[db.DbValue]) -> db.QueryResult ! OrmError {
+		match self.database.Query(sql, params) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(OrmError.FromDb(e))
+		}
+	}
+
+	/// Executes a parameterized SQL statement on the pool/database.
+	pub fun Exec(self, sql: String, params: List[db.DbValue]) -> db.ExecResult ! OrmError {
+		match self.database.Exec(sql, params) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(OrmError.FromDb(e))
+		}
+	}
+
+	/// Executes a `sql_builder.BuiltSql` query on the pool/database.
+	pub fun QueryBuilt(self, built: sql_builder.BuiltSql) -> db.QueryResult ! OrmError {
+		match self.database.QueryBuilt(built) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(OrmError.FromDb(e))
+		}
+	}
+
+	/// Executes a `sql_builder.BuiltSql` write statement on the pool/database.
+	pub fun ExecBuilt(self, built: sql_builder.BuiltSql) -> db.ExecResult ! OrmError {
+		match self.database.ExecBuilt(built) {
+			.Ok(r) => .Ok(r)
+			.Err(e) => .Err(OrmError.FromDb(e))
+		}
+	}
+
+	/// Builds and executes a `QueryWrapper` `SELECT` query.
+	pub fun QueryWrapperRows(self, wrapper: QueryWrapper) -> db.QueryResult ! OrmError {
+		let built = try wrapper.WithLimits(self.limits).BuildSelect(self.database.Dialect())
+		self.QueryBuilt(built)
+	}
+
+	/// Builds and executes a `QueryWrapper` `UPDATE` statement.
+	pub fun ExecUpdate(self, wrapper: QueryWrapper) -> db.ExecResult ! OrmError {
+		let built = try wrapper.WithLimits(self.limits).BuildUpdate(self.database.Dialect())
+		self.ExecBuilt(built)
+	}
+
+	/// Builds and executes a `QueryWrapper` `DELETE` statement.
+	pub fun ExecDelete(self, wrapper: QueryWrapper) -> db.ExecResult ! OrmError {
+		let built = try wrapper.WithLimits(self.limits).BuildDelete(self.database.Dialect())
+		self.ExecBuilt(built)
+	}
+
+	/// Executes `fn` inside a database transaction with automatic rollback on any `OrmError` or `DbError`.
+	pub fun WithTx(self, fn: (OrmTx) -> Unit ! OrmError) -> Unit ! OrmError {
+		let capturedErr: ^?OrmError = box .None
+		let dialect = self.database.Dialect()
+		let limits = self.limits
+		let dbRes = self.database.WithTx { rawTx =>
+			let otx = OrmTx{ tx: rawTx; dialect: dialect; limits: limits }
+			match fn(otx) {
+				.Ok(_) => .Ok(.())
+				.Err(oe) => {
+					*capturedErr = .Some(oe)
+					.Err(db.DbError.Query(oe.ToString()))
+				}
+			}
+		}
+		match dbRes {
+			.Ok(_) => .Ok(.())
+			.Err(de) => match *capturedErr {
+				.Some(oe) => .Err(oe)
+				.None => .Err(OrmError.FromDb(de))
+			}
+		}
+	}
+
+	/// Closes the underlying database / connection pool.
+	pub fun Close(self) {
+		self.database.Close()
+	}
+}
