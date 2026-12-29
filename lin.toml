@@ -1,7 +1,7 @@
 [package]
 name = "orm"
 version = "0.1.4"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin L2 compile-time ORM with db.ConnectionPool sessions, N+1-free HasMany/BelongsTo preloading, L2 schema migrator, QueryWrapper, sqlc templates, soft-delete, and optimistic locking."
 description_zh = "纯 Lin L2 编译期 ORM，支持 db.ConnectionPool 会话与事务、无 N+1 HasMany/BelongsTo 批量预加载、L2 Schema 迁移器、QueryWrapper、sqlc 模板、软删除与乐观锁。"
