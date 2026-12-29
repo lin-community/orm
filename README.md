@@ -1,8 +1,10 @@
 # orm
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin compile-time, zero-reflection ORM combining **MyBatis-Plus entity codegen** (`std.gen`), **`sqlc` SQL-First templates**, and a fluent **`QueryWrapper`** backed by [`sql-builder`](https://github.com/lin-community/sql-builder) and [`db`](https://github.com/lin-community/db).
 
-Built for [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`.
+Built for [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`.
 
 ## Features
 
@@ -22,8 +24,8 @@ Add `orm` and its companion packages to `lin.toml` (using underscore aliases for
 
 ```toml
 [dependencies]
-"lin-community/orm" = ">=0.1.0"
-"lin-community/db" = ">=0.1.0"
+"lin-community/orm" = "0.1.4"
+"lin-community/db" = ">=0.2.0"
 sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.0" }
 gen_kit = { pkg = "lin-community/gen-kit", version = ">=0.1.0" }
 ```
@@ -97,6 +99,9 @@ let source = try orm.GenerateSqlcModule(queries, "users_repo")
 - Query wrapper: `QueryWrapper` (`New`, `WithLimits`, `Select`, `Set`, `SetInt`, `SetText`, `SetBool`, `SetNull`, `WithSoftDelete`, `Eq`, `EqInt`, `EqText`, `Ne`, `Gt`, `Gte`, `Lt`, `Lte`, `Like`, `InInts`, `IsNull`, `IsNotNull`, `OrderByAllowed`, `Page`, `OrderByPageAllowed`, `BuildSelect`, `BuildCount`, `BuildUpdate`, `BuildDelete`, `BuildSoftDelete`)
 - SQL-First: `SqlCmdKind` (`One`, `Many`, `Exec`), `ParsedSqlQuery`, `ParseSqlQueries`, `ParseSqlQueriesWithLimits`, `CompileSqlQuery`, `CompileSqlQueryWithLimits`, `GenerateSqlcModule`
 - Entity codegen (`@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)`): `GenerateOrmFromSnapshot`
+- Sessions & transactions: `OrmSession` (`FromDatabase`, `FromPool`, `FromPoolWithLimits`, `Database`, `Dialect`, `Limits`, `PoolStats`, `Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, `QueryWrapperRows`, `ExecUpdate`, `ExecDelete`, `WithTx`, `Close`), `OrmTx` (`RawTx`, `Dialect`, `Query`, `Exec`, `QueryBuilt`, `ExecBuilt`, `QueryWrapperRows`, `ExecUpdate`, `ExecDelete`)
+- Batch eager preloading: `PreloadHasMany`, `PreloadHasManyStr`, `PreloadBelongsTo`, `PreloadBelongsToStr`
+- Schema migrator: `DEFAULT_MIGRATIONS_TABLE`, `SchemaMigrationResult`, `SchemaMigrator` (`New`, `WithTable`, `TableName`, `EnsureTable`, `ListApplied`, `PlanPending`, `MigrateUp`, `RollbackSteps`)
 
 ## Security Guarantees
 
@@ -129,7 +134,7 @@ lin bench . --samples 5 --time 200ms
 
 ## Known Limitations
 
-- Automatic multi-table relation preloading / lazy-loading graphs are intentionally out of scope; use the SQL-First `.sql` template mode for complex `JOIN` and reporting queries.
+- Lazy-loading relation graphs are intentionally out of scope; use `PreloadHasMany`/`PreloadBelongsTo` for explicit batch eager loading or the SQL-First `.sql` template mode for complex `JOIN` and reporting queries.
 - `GenerateOrmFromSnapshot` is gated behind `@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)` because it depends on `std.gen`; the attributes, `QueryWrapper`, pagination, and `sqlc` parser/codegen modules remain pure and target-independent.
 - Generated `FromRow` supports `I64`, `I32`, `String`, `Bool`, `F64`, and `List[U8]` fields; other types emit a generator error diagnostic.
 
