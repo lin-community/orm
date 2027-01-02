@@ -24,7 +24,7 @@ Add `orm` and its companion packages to `lin.toml` (using underscore aliases for
 
 ```toml
 [dependencies]
-"lin-community/orm" = "0.1.6"
+"lin-community/orm" = "0.1.9"
 "lin-community/db" = ">=0.2.0"
 sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.0" }
 gen_kit = { pkg = "lin-community/gen-kit", version = ">=0.1.0" }
@@ -112,26 +112,36 @@ let source = try orm.GenerateSqlcModule(queries, "users_repo")
 
 ## Performance Benchmarks
 
-Measured with `lin bench . --samples 5 --time 200ms` (`Lin 0.22.0-rc.1`, `aarch64-macos` Apple Silicon):
+Measured with `lin bench --opt speed --time 100ms --samples 3 .` (`Lin 0.22.0`, `aarch64-macos` Apple Silicon):
 
-| Benchmark | `0.1.5` Baseline | `0.1.6` Optimized | Speedup | B/op (`0.1.5 -> 0.1.6`) | allocs/op (`0.1.5 -> 0.1.6`) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseSqlTemplate100` | 166.8 us | 117.7 us | **1.42x** | 59.9 KB -> 38.8 KB | 811 -> 421 |
-| `BenchCompileSqlQueryPostgres` | 2.4 us | 1.6 us | **1.50x** | 800 B -> 610 B | 10 -> 5 |
-| `BenchCompileSqlQueryPostgresInto` (zero-alloc) | 2.4 us (allocating) | 1.1 us | **2.18x** | 800 B -> **0 B** | 10 -> **0** |
-| `BenchQueryWrapperSelect` | 7.4 us | 3.6 us | **2.06x** | 4.4 KB -> 735 B | 35 -> 7 |
-| `BenchQueryWrapperSelectInto` (zero-alloc) | 7.4 us (allocating) | 1.7 us | **4.35x** | 4.4 KB -> **0 B** | 35 -> **0** |
-| `BenchPageBuild100` | 451.0 us | 250.3 us | **1.80x** | 178.2 KB -> 49.9 KB | 2501 -> 699 |
+| Benchmark | Median (`Lin 0.22.0`) | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| `BenchParseSqlTemplate100` | `98.5 us` | `24.5 KB` | `207` |
+| `BenchCompileSqlQueryPostgres` | `1.7 us` | `607 B` | `5` |
+| `BenchCompileSqlQueryPostgresInto` (zero-alloc) | `1.2 us` | **`0 B`** | **`0`** |
+| `BenchQueryWrapperSelect` | `3.5 us` | `729 B` | `7` |
+| `BenchQueryWrapperSelectInto` (zero-alloc) | `1.6 us` | **`0 B`** | **`0`** |
+| `BenchPageBuild100` | `264.5 us` | `50.1 KB` | `701` |
+
+## Stress & Fault-Injection Verification
+
+Validated with a standalone 62-second (`62.011s` / `62.61s` wall) 8-worker concurrent stress & fault-injection harness built with `Lin 0.22.0 --opt speed` on `aarch64-macos`:
+
+- **Throughput**: `9,611,968` total ORM operations (`155,004 ops/sec`, `457.4 MB` rendered SQL across Postgres/MySQL/SQLite, `761,344` worker iterations, `p50 = 116 us` / `p95 = 1,678 us` per ~12.6-op iteration).
+- **Fault Injection & Recovery (`3,426,048 / 3,426,048` = `100%`)**: `2,284,032` SQL-injection identifier / `ORDER BY` / cross-tenant bypass attempts rejected (`.UnsafeQuery`), `761,344` budget overflows rejected (`.LimitExceeded`), `95,168` optimistic-lock stale-version conflicts rolled back & retried cleanly, `95,168` injected DB constraint errors rolled back, and `190,336` forced transaction hook aborts rolled back cleanly.
+- **Resource & Leak Hygiene**: Peak RSS `68.84 MiB` (`0` page faults, `0` swaps), `0` leaked pool or physical connections, `0` unexpected errors or panics.
+- **Scope Disclosure**: Measured locally on `aarch64-macos`; a 24-hour `x86_64-linux` soak test has not been run.
 
 ## Verification
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## Known Limitations

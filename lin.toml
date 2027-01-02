@@ -1,6 +1,6 @@
 [package]
 name = "orm"
-version = "0.1.8"
+version = "0.1.9"
 lin = ">=0.22.0"
 entry = "src"
 description = "Pure-Lin L2 compile-time ORM with db.ConnectionPool sessions, N+1-free HasMany/BelongsTo preloading, L2 schema migrator, QueryWrapper, sqlc templates, soft-delete, and optimistic locking."

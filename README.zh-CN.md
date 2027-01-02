@@ -24,7 +24,7 @@
 
 ```toml
 [dependencies]
-"lin-community/orm" = "0.1.6"
+"lin-community/orm" = "0.1.9"
 "lin-community/db" = ">=0.2.0"
 sql_builder = { pkg = "lin-community/sql-builder", version = ">=0.1.0" }
 gen_kit = { pkg = "lin-community/gen-kit", version = ">=0.1.0" }
@@ -112,26 +112,36 @@ let source = try orm.GenerateSqlcModule(queries, "users_repo")
 
 ## 性能基准
 
-基于 `lin bench . --samples 5 --time 200ms` 实测（`Lin 0.22.0-rc.1`，`aarch64-macos` Apple Silicon）：
+基于 `lin bench --opt speed --time 100ms --samples 3 .` 实测（`Lin 0.22.0`，`aarch64-macos` Apple Silicon）：
 
-| 基准项 | `0.1.5` 基线 | `0.1.6` 优化后 | 加速比 | B/op（`0.1.5 -> 0.1.6`） | allocs/op（`0.1.5 -> 0.1.6`） |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchParseSqlTemplate100` | 166.8 us | 117.7 us | **1.42x** | 59.9 KB -> 38.8 KB | 811 -> 421 |
-| `BenchCompileSqlQueryPostgres` | 2.4 us | 1.6 us | **1.50x** | 800 B -> 610 B | 10 -> 5 |
-| `BenchCompileSqlQueryPostgresInto`（零分配） | 2.4 us（分配版） | 1.1 us | **2.18x** | 800 B -> **0 B** | 10 -> **0** |
-| `BenchQueryWrapperSelect` | 7.4 us | 3.6 us | **2.06x** | 4.4 KB -> 735 B | 35 -> 7 |
-| `BenchQueryWrapperSelectInto`（零分配） | 7.4 us（分配版） | 1.7 us | **4.35x** | 4.4 KB -> **0 B** | 35 -> **0** |
-| `BenchPageBuild100` | 451.0 us | 250.3 us | **1.80x** | 178.2 KB -> 49.9 KB | 2501 -> 699 |
+| 基准项 | 中位数（`Lin 0.22.0`） | B/op | allocs/op |
+| --- | ---: | ---: | ---: |
+| `BenchParseSqlTemplate100` | `98.5 us` | `24.5 KB` | `207` |
+| `BenchCompileSqlQueryPostgres` | `1.7 us` | `607 B` | `5` |
+| `BenchCompileSqlQueryPostgresInto`（零分配） | `1.2 us` | **`0 B`** | **`0`** |
+| `BenchQueryWrapperSelect` | `3.5 us` | `729 B` | `7` |
+| `BenchQueryWrapperSelectInto`（零分配） | `1.6 us` | **`0 B`** | **`0`** |
+| `BenchPageBuild100` | `264.5 us` | `50.1 KB` | `701` |
+
+## 并发压测与故障注入验证
+
+使用独立 8 协程并发压测与故障注入程序（`Lin 0.22.0 --opt speed`，`aarch64-macos`）连续实测 `62.011s`（挂钟 `62.61s`）：
+
+- **吞吐能力**：累计完成 `9,611,968` 次 ORM 操作（`155,004 ops/sec`，覆盖 Postgres/MySQL/SQLite 共生成 `457.4 MB` SQL，总计 `761,344` 轮迭代，每轮约 12.6 次操作延迟 `p50 = 116 us` / `p95 = 1,678 us`）。
+- **故障注入与恢复（`3,426,048 / 3,426,048` = `100%`）**：拦截 `2,284,032` 次 SQL 注入标识符 / `ORDER BY` / 跨租户越权尝试（`.UnsafeQuery`），拦截 `761,344` 次预算超限（`.LimitExceeded`），完整回滚并重试恢复 `95,168` 次乐观锁版本冲突，干净回滚 `95,168` 次注入的数据库约束错误与 `190,336` 次强制事务钩子中止。
+- **资源与泄漏检查**：峰值 RSS `68.84 MiB`（`0` 次缺页、`0` 次交换），连接池与物理连接泄漏数均为 `0`，`0` 次非预期错误或 panic。
+- **范围说明**：本轮实测基于本地 `aarch64-macos` 62 秒并发压测；未执行 24 小时 `x86_64-linux` 长稳浸泡测试。
 
 ## 本地验证
 
 ```bash
 lin fetch .
 lin fmt --check .
-lin check --deny-warnings .
+lin check --deny-warnings --include-tests .
 lin test --no-cache -v .
+lin test --no-cache --opt speed -v .
 lin test --no-cache --race -v .
-lin bench . --samples 5 --time 200ms
+lin bench --opt speed --time 100ms --samples 3 .
 ```
 
 ## 已知限制

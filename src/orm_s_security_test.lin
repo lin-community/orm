@@ -1,0 +1,591 @@
+//! Grade-S golden regression, adversarial security, fault-isolation, and concurrent --race tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import db
+import sql_builder
+import std.testing
+
+struct SecParentStr {
+	code: String
+	label: String
+}
+
+struct SecChildStr {
+	id: I64
+	parentCode: String
+}
+
+fun AssertSecErr[T](t: ^testing.Test, res: T ! OrmError, expected: OrmErrorKind, label: String) {
+	match res {
+		.Ok(_) => t.Fail(label + ": expected " + expected.ToString() + ", got Ok")
+		.Err(e) => t.Equal(e.kind.ToString(), expected.ToString(), label + ": " + e.ToString())
+	}
+}
+
+fun MakeSecStrRows(c0: String, t0: String, c1: String, t1: String, rows: List[List[db.DbValue]]) -> db.QueryResult {
+	let cols = [db.ColumnMeta.New(c0, t0), db.ColumnMeta.New(c1, t1)]
+	let out: List[db.Row] = []
+	for vals in rows {
+		out.Push(db.Row.New(cols, vals))
+	}
+	db.QueryResult{ columns: cols; rows: out; rowsAffected: 0 }
+}
+
+fun DecodeSecChildStr(row: db.Row) -> SecChildStr ! OrmError {
+	let id = match row.GetInt("id") {
+		.Ok(v) => v
+		.Err(e) => return .Err(OrmError.FromDb(e))
+	}
+	let pcode = match row.GetStr("parent_code") {
+		.Ok(v) => v
+		.Err(e) => return .Err(OrmError.FromDb(e))
+	}
+	.Ok(SecChildStr{ id: id; parentCode: pcode })
+}
+
+fun DecodeSecParentStr(row: db.Row) -> SecParentStr ! OrmError {
+	let code = match row.GetStr("code") {
+		.Ok(v) => v
+		.Err(e) => return .Err(OrmError.FromDb(e))
+	}
+	let label = match row.GetStr("label") {
+		.Ok(v) => v
+		.Err(e) => return .Err(OrmError.FromDb(e))
+	}
+	.Ok(SecParentStr{ code: code; label: label })
+}
+
+fun PreloadSecChildren(
+	s: OrmSession,
+	parents: List[SecParentStr],
+	fkCol: String,
+) -> Map[String, List[SecChildStr]] ! OrmError {
+	PreloadHasManyStr[SecParentStr, SecChildStr](
+		s,
+		parents,
+		p => p.code,
+		"child_items",
+		fkCol,
+		["id", "parent_code"],
+		DecodeSecChildStr,
+		c => c.parentCode,
+	)
+}
+
+fun PreloadSecParents(s: OrmSession, kids: List[SecChildStr]) -> Map[String, SecParentStr] ! OrmError {
+	PreloadBelongsToStr[SecChildStr, SecParentStr](
+		s,
+		kids,
+		c => c.parentCode,
+		"parent_items",
+		"code",
+		["code", "label"],
+		DecodeSecParentStr,
+		p => p.code,
+	)
+}
+
+fun CheckHostileIdent(t: ^testing.Test, bad: String, d: db.DbDialect, allowed: Slice[String]) {
+	let u = QueryWrapper.New("users")
+	let ts = sql_builder.SqlParam.Int(100)
+	AssertSecErr(t, QueryWrapper.New(bad).BuildSelect(d), .UnsafeQuery, "table")
+	AssertSecErr(t, u.Select([bad]).BuildSelect(d), .UnsafeQuery, "select")
+	AssertSecErr(t, u.Like(bad, "%abc%").BuildSelect(d), .UnsafeQuery, "like")
+	AssertSecErr(t, u.InInts(bad, [1, 2]).BuildSelect(d), .UnsafeQuery, "inInts")
+	AssertSecErr(t, u.InStrings(bad, ["a"]).BuildSelect(d), .UnsafeQuery, "inStrs")
+	AssertSecErr(t, u.IsNull(bad).BuildSelect(d), .UnsafeQuery, "isNull")
+	AssertSecErr(t, u.IsNotNull(bad).BuildSelect(d), .UnsafeQuery, "isNotNull")
+	AssertSecErr(t, u.OrderByAllowed(bad, true, allowed).BuildSelect(d), .UnsafeQuery, "orderBy")
+	if bad.Len() > 0 {
+		let bp = PageRequest.New(1, 10).WithOrder(bad, true)
+		AssertSecErr(t, u.OrderByPageAllowed(bp, allowed).BuildSelect(d), .UnsafeQuery, "pageOrder")
+	}
+	AssertSecErr(t, u.EqInt("id", 1).BuildSoftDelete(d, bad, 1), .UnsafeQuery, "softDel")
+	AssertSecErr(t, u.EqInt("id", 1).BuildSoftDeleteAt(d, bad, ts), .UnsafeQuery, "softDelAt")
+}
+
+// 1. SQL injection & invalid-filter/identifier rejection + overly deep/wide predicates.
+@Test
+fun TestGradeSSqlInjectionOrderLikeInNulAndWidePredicates(t: ^testing.Test) {
+	let allowed: List[String] = ["id", "created_at", "sys_user.score"]
+	let allowedSlice = allowed.AsSlice()
+	let hostileIdents: List[String] = [
+		"", "users; DROP TABLE users;--", "col--comment", "col/*block*/", "col\0nul", "col\tspace",
+		"col\r\nline", #""quoted""#, "`backtick`", "'single'", ".leading_dot", "trailing_dot.",
+		"a.b.c", "9starts_digit", "a".Repeat(129),
+	]
+	let dialects: List[db.DbDialect] = [.Postgres, .Mysql, .Sqlite]
+
+	for bad in hostileIdents {
+		for d in dialects {
+			CheckHostileIdent(t, bad, d, allowedSlice)
+		}
+	}
+
+	// Non-allowlisted ORDER BY and unvalidated PageRequest.orderBy must fail closed.
+	let u = QueryWrapper.New("users")
+	AssertSecErr(
+		t,
+		u.OrderByAllowed("password_hash", false, allowedSlice).BuildSelect(.Postgres),
+		.UnsafeQuery,
+		"non-allowlist",
+	)
+	let unvalPage = PageRequest.New(1, 10).WithOrder("id; DROP TABLE users;--", true)
+	AssertSecErr(t, u.Page(unvalPage).BuildSelect(.Postgres), .UnsafeQuery, "unvalidated orderBy")
+
+	// Hostile LIKE and IN values must bind strictly as parameters, never interpolated into SQL.
+	let p1 = "%' OR 1=1; DROP TABLE users;--"
+	let p2 = "x/*comment*/' UNION SELECT secret FROM vault--\0"
+	for d in dialects {
+		let w = u.Select(["id", "name"])
+			.Like("name", p1)
+			.InStrings("role", [p1, p2, "member"])
+			.OrderByAllowed("created_at", true, allowedSlice)
+		let built = match w.BuildSelect(d) {
+			.Ok(b) => b
+			.Err(e) => {
+				t.Fail("parameterized LIKE/IN failed: " + e.ToString())
+				return
+			}
+		}
+		t.Assert(!built.sql.Contains("DROP TABLE"), "no DROP TABLE in SQL")
+		t.Assert(!built.sql.Contains("UNION SELECT"), "no UNION SELECT in SQL")
+		t.Assert(!built.sql.Contains("/*comment*/"), "no comment payload in SQL")
+		t.Equal(built.params.Len(), 4)
+	}
+
+	// Empty IN lists must render safe `1 = 0` with zero parameters.
+	let emptyIn = match u.InInts("id", []).InStrings("code", []).BuildSelect(.Postgres) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("empty IN failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(emptyIn.sql, #"SELECT * FROM "users" WHERE 1 = 0 AND 1 = 0"#)
+	t.Equal(emptyIn.params.Len(), 0)
+
+	// Overly deep/wide predicates and column/param/page budgets must fail closed with LimitExceeded.
+	var tight = OrmLimits.Default()
+	tight.maxConditions = 8
+	tight.maxColumns = 4
+	tight.maxParams = 10
+	tight.maxPageSize = 50
+	let ev = QueryWrapper.New("events").WithLimits(tight)
+
+	var deepW = ev
+	var ci: I64 = 0
+	for ci < 9 {
+		deepW = deepW.EqInt("c", ci)
+		ci += 1
+	}
+	AssertSecErr(t, deepW.BuildSelect(.Postgres), .LimitExceeded, "maxConditions")
+	AssertSecErr(t, ev.Select(["c1", "c2", "c3", "c4", "c5"]).BuildSelect(.Postgres), .LimitExceeded, "maxColumns")
+	AssertSecErr(
+		t,
+		ev.InInts("id", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]).BuildSelect(.Postgres),
+		.LimitExceeded,
+		"maxParams",
+	)
+	AssertSecErr(t, ev.Page(PageRequest.New(1, 51)).BuildSelect(.Postgres), .LimitExceeded, "maxPageSize")
+	AssertSecErr(
+		t,
+		PageRequest.New(9223372036854775807, 10).Normalize(OrmLimits.Default()),
+		.LimitExceeded,
+		"pageNum overflow",
+	)
+
+	// sqlc comment/quote/NUL/malformed-header negative checks.
+	let badTpls: List[String] = [
+		"-- name: Bad;Name :one\nSELECT 1;",
+		"-- name: Bad\0Name :one\nSELECT 1;",
+		"-- name: BadKind :drop\nSELECT 1;",
+		"-- name: UnclosedNested :one\nSELECT /* outer /* inner */ 1;",
+		"-- name: UnclosedSingle :one\nSELECT 'abc :id;",
+		"-- name: UnclosedBacktick :one\nSELECT `col FROM t;",
+	]
+	for badTpl in badTpls {
+		AssertSecErr(t, ParseSqlQueries(badTpl), .InvalidSqlTemplate, "bad sqlc")
+	}
+}
+
+// 2. Transaction rollback & savepoint fault isolation (no leaked state or pool connections).
+@Test
+fun TestGradeSTxRollbackSavepointAndFaultIsolation(t: ^testing.Test) {
+	let driver = db.MockDriver.New(.Postgres)
+	let pool = match db.ConnectionPool.New(=> driver.Acquire(), db.PoolConfig{ maxOpen: 3; maxIdle: 3 }) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pool init failed: " + e.ToString())
+			return
+		}
+	}
+	let session = OrmSession.FromPool(.Postgres, "mock-pg-tx", pool)
+	defer {
+		session.Close()
+	}
+
+	// A. Failed DB query after step 1 inside WithTx rolls back cleanly and leaks 0 connections.
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	driver.PushError(db.DbError.Constraint("unique_violation"))
+	let txDbFail = session.WithTx { tx =>
+		_ = try tx.ExecUpdate(QueryWrapper.New("ledger").SetInt("amount", 100).EqInt("id", 1))
+		_ = try tx.ExecUpdate(QueryWrapper.New("ledger").SetInt("amount", 200).EqInt("id", 2))
+		.Ok(.())
+	}
+	AssertSecErr(t, txDbFail, .Db, "second stmt DB failure rolls back")
+	let sqlsA = driver.RecordedSqls()
+	t.Equal(sqlsA[0], "BEGIN")
+	t.Equal(sqlsA[sqlsA.Len() - 1], "ROLLBACK")
+	match session.PoolStats() {
+		.Some(st) => t.Equal(st.inUse, 0, "0 leaked conns after DB rollback")
+		.None => t.Fail("expected PoolStats")
+	}
+
+	// B. Failed hook / unsafe query inside WithTx preserves exact OrmErrorKind & rolls back.
+	driver.ClearHistory()
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	let txUnsafe = session.WithTx { tx =>
+		_ = try tx.ExecUpdate(QueryWrapper.New("ledger").SetInt("amount", 50).EqInt("id", 1))
+		_ = try tx.ExecDelete(QueryWrapper.New("ledger"))
+		.Ok(.())
+	}
+	AssertSecErr(t, txUnsafe, .UnsafeQuery, "unsafe tx write rolls back")
+	let sqlsB = driver.RecordedSqls()
+	t.Equal(sqlsB[0], "BEGIN")
+	t.Equal(sqlsB[sqlsB.Len() - 1], "ROLLBACK")
+
+	// C. Savepoint fault isolation: inner failure -> ROLLBACK TO SAVEPOINT -> outer tx commits.
+	driver.ClearHistory()
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 })
+	driver.PushError(db.DbError.Constraint("inner_step_conflict"))
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 })
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 })
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+
+	let spRecovered = box false
+	let spRes = session.WithTx { tx =>
+		_ = try tx.ExecUpdate(QueryWrapper.New("orders").SetText("status", "processing").EqInt("id", 10))
+		_ = try tx.Exec("SAVEPOINT sp_inner", [])
+		match tx.ExecUpdate(QueryWrapper.New("inventory").SetInt("qty", -1).EqInt("sku", 99)) {
+			.Ok(_) => {}
+			.Err(_) => {
+				_ = try tx.Exec("ROLLBACK TO SAVEPOINT sp_inner", [])
+				_ = try tx.Exec("RELEASE SAVEPOINT sp_inner", [])
+				*spRecovered = true
+			}
+		}
+		_ = try tx.ExecUpdate(QueryWrapper.New("orders").SetText("status", "backordered").EqInt("id", 10))
+		.Ok(.())
+	}
+	if let .Err(e) = spRes {
+		t.Fail("savepoint recovery tx failed: " + e.ToString())
+	}
+	t.Assert(*spRecovered, "savepoint recovery executed")
+	let sqlsC = driver.RecordedSqls()
+	t.Equal(sqlsC[0], "BEGIN")
+	t.Equal(sqlsC[2], "SAVEPOINT sp_inner")
+	t.Equal(sqlsC[4], "ROLLBACK TO SAVEPOINT sp_inner")
+	t.Equal(sqlsC[5], "RELEASE SAVEPOINT sp_inner")
+	t.Equal(sqlsC[sqlsC.Len() - 1], "COMMIT")
+
+	// D. Tenant-scoped session inside WithTx rejects cross-tenant write and rolls back cleanly.
+	let tSession = match session.WithTenantInt("tenant_id", 42) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("WithTenantInt failed: " + e.ToString())
+			return
+		}
+	}
+	driver.ClearHistory()
+	let txEvil = tSession.WithTx { tx =>
+		let evil = QueryWrapper.New("orders")
+			.WithTenantInt("tenant_id", 999)
+			.SetText("status", "x")
+			.EqInt("id", 1)
+		_ = try tx.ExecUpdate(evil)
+		.Ok(.())
+	}
+	AssertSecErr(t, txEvil, .UnsafeQuery, "cross-tenant tx write rolls back")
+	let sqlsD = driver.RecordedSqls()
+	t.Equal(sqlsD[0], "BEGIN")
+	t.Equal(sqlsD[sqlsD.Len() - 1], "ROLLBACK")
+	match session.PoolStats() {
+		.Some(st) => t.Equal(st.inUse, 0, "pool leak-free after rollbacks")
+		.None => t.Fail("expected PoolStats")
+	}
+	session.Close()
+	t.Equal(driver.ActiveConns(), 0, "0 leaked physical conns")
+}
+
+// 3. Optimistic-lock conflict retry, soft-delete isolation, and preload boundary/empty-set edge cases.
+@Test
+fun TestGradeSOptimisticLockSoftDeleteAndPreloadBoundaries(t: ^testing.Test) {
+	let driver = db.MockDriver.New(.Postgres)
+	let session = OrmSession.FromDatabase(driver.Database())
+
+	// A. Optimistic-lock conflict followed by version-bumped retry succeeds cleanly.
+	let baseW = QueryWrapper.New("wallets")
+		.WithTenantInt("tenant_id", 7)
+		.WithSoftDelete("del_flag", 0)
+		.SetInt("balance", 400)
+		.EqInt("id", 55)
+	let v1 = baseW.WithOptimisticLock("version", 1)
+	let v2 = baseW.WithOptimisticLock("version", 2)
+
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 0; lastInsertId: 0 })
+	AssertSecErr(t, session.ExecUpdateOptimistic(v1, "Wallet"), .OptimisticLockConflict, "stale v1 conflict")
+	driver.PushExecResult(db.ExecResult{ rowsAffected: 1; lastInsertId: 0 })
+	if let .Err(e) = session.ExecUpdateOptimistic(v2, "Wallet") {
+		t.Fail("retry v2 failed: " + e.ToString())
+	}
+	let retryBuilt = match v2.BuildUpdate(.Mysql) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("MySQL optimistic build failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(
+		retryBuilt.sql,
+		"UPDATE `wallets` SET `balance` = ?, `version` = ? WHERE `tenant_id` = ? AND `del_flag` = ? AND `id` = ? AND `version` = ?",
+	)
+	t.Equal(retryBuilt.params.Len(), 6)
+
+	// B. Soft-delete without WHERE fails closed; idempotent BuildSoftDeleteAt avoids duplicate IS NULL.
+	let tsVal = sql_builder.SqlParam.Int(1700000000)
+	AssertSecErr(
+		t,
+		QueryWrapper.New("wallets").BuildSoftDelete(.Postgres, "del_flag", 1),
+		.UnsafeQuery,
+		"softDel no WHERE",
+	)
+	AssertSecErr(
+		t,
+		QueryWrapper.New("wallets").BuildSoftDeleteAt(.Postgres, "deleted_at", tsVal),
+		.UnsafeQuery,
+		"softDelAt no WHERE",
+	)
+
+	let isoTs = sql_builder.SqlParam.Text("2027-01-02T00:00:00Z")
+	let sdAt = match QueryWrapper.New("wallets")
+		.WithSoftDeleteNull("deleted_at")
+		.EqInt("id", 9)
+		.BuildSoftDeleteAt(.Sqlite, "deleted_at", isoTs) {
+		.Ok(b) => b
+		.Err(e) => {
+			t.Fail("BuildSoftDeleteAt failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sdAt.sql, #"UPDATE "wallets" SET "deleted_at" = ? WHERE "deleted_at" IS NULL AND "id" = ?"#)
+	t.Equal(sdAt.params.Len(), 2)
+
+	// C. Preload boundary & empty-set edge cases (empty inputs, blank FKs, duplicates, limits, SQLi).
+	driver.ClearHistory()
+	let emptyParents: List[SecParentStr] = []
+	match PreloadSecChildren(session, emptyParents, "parent_code") {
+		.Ok(m) => t.Equal(m.Len(), 0)
+		.Err(e) => t.Fail("empty PreloadHasManyStr: " + e.ToString())
+	}
+	t.Equal(driver.RecordedSqls().Len(), 0)
+
+	let blankChildren: List[SecChildStr] = [
+		SecChildStr{ id: 1; parentCode: "" },
+		SecChildStr{ id: 2; parentCode: "" },
+	]
+	match PreloadSecParents(session, blankChildren) {
+		.Ok(m) => t.Equal(m.Len(), 0)
+		.Err(e) => t.Fail("blank PreloadBelongsToStr: " + e.ToString())
+	}
+	t.Equal(driver.RecordedSqls().Len(), 0)
+
+	let strParents = [
+		SecParentStr{ code: "A"; label: "Alpha" },
+		SecParentStr{ code: "B"; label: "Beta" },
+		SecParentStr{ code: "A"; label: "Alpha-dup" },
+	]
+	let childRows: List[List[db.DbValue]] = [
+		[db.DbValue.Int(10), db.DbValue.Text("A")],
+		[db.DbValue.Int(11), db.DbValue.Text("ORPHAN")],
+	]
+	driver.PushResult(MakeSecStrRows("id", "BIGINT", "parent_code", "TEXT", childRows))
+	match PreloadSecChildren(session, strParents, "parent_code") {
+		.Ok(g) => {
+			t.Equal(driver.RecordedSqls().Len(), 1)
+			t.Equal(driver.RecordedParams()[0].Len(), 2)
+			t.Equal((g.Get("A") ?? []).Len(), 1)
+			t.Equal((g.Get("B") ?? []).Len(), 0)
+			t.Equal((g.Get("ORPHAN") ?? []).Len(), 1)
+		}
+		.Err(e) => t.Fail("PreloadHasManyStr: " + e.ToString())
+	}
+
+	driver.ClearHistory()
+	driver.PushResult(MakeSecStrRows("code", "TEXT", "label", "TEXT", [[db.DbValue.Text("A"), db.DbValue.Text("Alpha")]]))
+	let mixKids = [
+		SecChildStr{ id: 1; parentCode: "A" },
+		SecChildStr{ id: 2; parentCode: "" },
+		SecChildStr{ id: 3; parentCode: "A" },
+	]
+	match PreloadSecParents(session, mixKids) {
+		.Ok(pm) => {
+			t.Equal(driver.RecordedSqls().Len(), 1)
+			t.Equal(driver.RecordedParams()[0].Len(), 1)
+			t.Assert(pm.Has("A"))
+		}
+		.Err(e) => t.Fail("PreloadBelongsToStr: " + e.ToString())
+	}
+
+	// Preload maxParams / bad column guards issue 0 queries.
+	let tightPool = match db.ConnectionPool.New(=> driver.Acquire(), db.PoolConfig{ maxOpen: 2; maxIdle: 2 }) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("tight pool failed: " + e.ToString())
+			return
+		}
+	}
+	var tightLimits = OrmLimits.Default()
+	tightLimits.maxParams = 1
+	let tightSession = match OrmSession.FromPoolWithLimits(.Postgres, "tight", tightPool, db.DbLimits.Default(), tightLimits) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("FromPoolWithLimits failed: " + e.ToString())
+			return
+		}
+	}
+	defer {
+		tightSession.Close()
+	}
+	driver.ClearHistory()
+	AssertSecErr(t, PreloadSecChildren(tightSession, strParents, "parent_code"), .LimitExceeded, "preload maxParams")
+	AssertSecErr(t, PreloadSecChildren(session, strParents, "parent_code;DROP"), .UnsafeQuery, "preload hostile FK")
+	t.Equal(driver.RecordedSqls().Len(), 0)
+}
+
+// 4. Multi-worker concurrent --race test covering QueryWrapper, sqlc parse/render, and pooled OrmSession + rollbacks.
+@When(BuildTarget.HAS_THREADS)
+@Test
+fun TestGradeSConcurrentWrapperSqlcAndPooledTxRollbackRace(t: ^testing.Test) {
+	let sqlTpl = """
+		-- name: FindAccount :one
+		SELECT id::bigint, name FROM accounts WHERE tenant_id = :tenant_id AND id = :id AND 'literal :skip' <> :tag;
+		-- name: TouchAccount :exec
+		UPDATE accounts SET updated_at = :ts WHERE tenant_id = :tenant_id AND id = :id;
+
+		"""
+	let driver = db.MockDriver.New(.Postgres)
+	let pool = match db.ConnectionPool.New(=> driver.Acquire(), db.PoolConfig{ maxOpen: 6; maxIdle: 6 }) {
+		.Ok(p) => p
+		.Err(e) => {
+			t.Fail("pool init failed: " + e.ToString())
+			return
+		}
+	}
+	let baseSession = OrmSession.FromPool(.Postgres, "mock-race-s", pool)
+	defer {
+		baseSession.Close()
+	}
+
+	let allowed: List[String] = ["id", "updated_at"]
+	let workers: I64 = 8
+	let iters: I64 = 30
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < workers {
+		let wid = w + 1
+		let tSession = match baseSession.WithTenantInt("tenant_id", wid) {
+			.Ok(s) => s
+			.Err(e) => panic e.ToString()
+		}
+		tasks.Push(spawn {
+			let parsedOut = List[ParsedSqlQuery].WithCapacity(4)
+			let sqlBuf = List[U8].WithCapacity(256)
+			let paramBuf = List[sql_builder.SqlParam].WithCapacity(8)
+			var i: I64 = 0
+			for i < iters {
+				if let .Err(_) = ParseSqlQueriesInto(sqlTpl, OrmLimits.Default(), parsedOut) {
+					return false
+				}
+				if parsedOut.Len() != 2 {
+					return false
+				}
+				let bound = Map[String, db.DbValue].New()
+				bound.Set("tenant_id", db.DbValue.Int(wid))
+				bound.Set("id", db.DbValue.Int(i + 1))
+				bound.Set("tag", db.DbValue.Text("ok"))
+				if let .Err(_) = CompileSqlQueryInto(parsedOut[0], .Postgres, bound, sqlBuf, paramBuf) {
+					return false
+				}
+				if paramBuf.Len() != 3 || sqlBuf.Len() == 0 {
+					return false
+				}
+				let q = QueryWrapper.New("accounts")
+					.Select(["id", "name"])
+					.WithSoftDeleteNull("deleted_at")
+					.EqInt("id", i + 1)
+					.OrderByAllowed("id", true, allowed.AsSlice())
+					.Page(PageRequest.New(1, 20))
+				if let .Err(_) = q.BuildSelectInto(.Postgres, sqlBuf, paramBuf) {
+					return false
+				}
+				match QueryWrapper.New("accounts")
+					.OrderByAllowed("id;DROP", false, allowed.AsSlice())
+					.BuildSelect(.Postgres) {
+					.Ok(_) => return false
+					.Err(e) => {
+						if e.kind != .UnsafeQuery {
+							return false
+						}
+					}
+				}
+				if let .Err(_) = tSession.QueryWrapperRows(q) {
+					return false
+				}
+				if i % 3 == 0 {
+					let rb = tSession.WithTx { tx =>
+						_ = try tx.QueryWrapperCount(q)
+						.Err(OrmError.OptimisticLockConflict("simulated conflict"))
+					}
+					match rb {
+						.Ok(_) => return false
+						.Err(e) => {
+							if e.kind != .OptimisticLockConflict {
+								return false
+							}
+						}
+					}
+				} else {
+					if let .Err(_) = tSession.WithTx(tx => {
+						let upd = QueryWrapper.New("accounts")
+							.WithOptimisticLock("version", i)
+							.SetText("name", "w")
+							.EqInt("id", i + 1)
+						_ = try tx.ExecUpdate(upd)
+						.Ok(.())
+					}) {
+						return false
+					}
+				}
+				i += 1
+			}
+			true
+		})
+		w += 1
+	}
+
+	for task in tasks {
+		t.Assert(task.Join(), "concurrent Grade-S worker failed")
+	}
+	match baseSession.PoolStats() {
+		.Some(st) => {
+			t.Equal(st.inUse, 0, "0 leaked pool conns")
+			t.Assert(st.open <= 6, "pool open <= 6")
+		}
+		.None => t.Fail("expected PoolStats")
+	}
+	baseSession.Close()
+	t.Equal(driver.ActiveConns(), 0, "0 leaked physical conns")
+}
