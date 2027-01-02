@@ -53,10 +53,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if grep -RInE 'std\.ffi|core\.ffi|@Extern|@Link|curl|stty' src --include='*.lin' --exclude='*_test.lin'; then
-            echo "::error::pure package contains FFI/external dependencies"
+          if grep -RInE 'std\.ffi|core\.ffi|@Extern|@Link|\bunsafe\b|curl|stty' src --include='*.lin' --exclude='*_test.lin'; then
+            echo "::error::pure package contains FFI/unsafe/external dependencies"
             exit 1
           fi
+          while IFS= read -r f; do
+            lines=$(wc -l < "$f")
+            if [ "$lines" -gt 600 ]; then
+              echo "::error::non-test file exceeds 600 lines: $f ($lines lines)"
+              exit 1
+            fi
+          done < <(find src -name '*.lin' ! -name '*_test.lin')
           if grep -rnE '(/Use[r]s/|/ho[m]e/|mogu[d]/lin)' . --exclude-dir=.git --exclude-dir=.lin --exclude-dir=.github; then
             echo "::error::repository contains hardcoded local paths or legacy repo URLs"
             exit 1
@@ -66,10 +73,13 @@ jobs:
         run: lin fmt --check .
 
       - name: Type check
-        run: lin check --deny-warnings .
+        run: lin check --deny-warnings --include-tests .
 
       - name: Run tests
         run: lin test --no-cache -v .
+
+      - name: Run tests (--opt speed)
+        run: lin test --no-cache --opt speed -v .
 
       - name: Race tests
         if: runner.os == 'Linux'

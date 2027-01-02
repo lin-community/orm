@@ -130,7 +130,7 @@ struct ParsedHeader {
 /// Attempts to parse a `-- name: <FnName> :one|:many|:exec` header line.
 /// Returns `.Ok(.Some(ParsedHeader))` on match, `.Ok(.None)` for non-header lines,
 /// or `.Err` when a `-- name:` directive is malformed.
-fun TryParseHeaderLine(bytes: Slice[U8], lineStart: I64, lineEnd: I64) -> ?ParsedHeader ! OrmError {
+fun TryParseHeaderLine(src: String, bytes: Slice[U8], lineStart: I64, lineEnd: I64) -> ?ParsedHeader ! OrmError {
 	let s = TrimByteStart(bytes, lineStart, lineEnd)
 	if s + 2 > lineEnd || bytes[s] != b'-' || bytes[s + 1] != b'-' {
 		return .Ok(.None)
@@ -149,7 +149,7 @@ fun TryParseHeaderLine(bytes: Slice[U8], lineStart: I64, lineEnd: I64) -> ?Parse
 	if p == nameStart {
 		return .Err(OrmError.InvalidSqlTemplate("missing query name after '-- name:'"))
 	}
-	let name = String.FromBytes(bytes[nameStart..p])
+	let name = src.Slice(nameStart, p)
 	let rc = ValidateSimpleIdentRange(bytes, nameStart, p)
 	if rc != 0 {
 		try CheckSimpleIdent(name, "query name")
@@ -178,24 +178,27 @@ fun TryParseHeaderLine(bytes: Slice[U8], lineStart: I64, lineEnd: I64) -> ?Parse
 			bytes[kindStart + 2] == b'e' && bytes[kindStart + 3] == b'c' {
 		SqlCmdKind.Exec
 	} else {
-		let kindStr = String.FromBytes(bytes[kindStart..kindEnd])
+		let kindStr = src.Slice(kindStart, kindEnd)
 		return .Err(OrmError.InvalidSqlTemplate("query '" + name + "' has invalid kind ':" + kindStr + "' (expected :one, :many, or :exec)"))
 	}
 	.Ok(.Some(ParsedHeader{ name: name; kind: kind }))
 }
 
-/// Scans `bytes` to extract unique `:paramName` placeholders in first-seen order.
+/// Scans `bytes[bodyStart..bodyEnd]` to extract unique `:paramName` placeholders in first-seen order.
 /// Skips single/double/backtick quoted segments, `--` comments, `/* ... */` comments, and `::` casts.
 /// Rejects unclosed quotes/block comments and enforces `limits.maxParams`.
 fun ExtractTemplateParamsBytes(
+	src: String,
 	bytes: Slice[U8],
+	bodyStart: I64,
+	bodyEnd: I64,
 	limits: OrmLimits,
 	internPool: List[String],
 ) -> List[String] ! OrmError {
-	let n = bytes.Len()
+	let n = bodyEnd
 	let params = List[String].WithCapacity(4)
 	var seenOpt: ?Map[String, Bool] = .None
-	var i: I64 = 0
+	var i = bodyStart
 	for i < n {
 		let b = bytes[i]
 		// Fast skip for spaces/newlines (< '"') and letters/operators (> ':' except '`').
@@ -312,7 +315,7 @@ fun ExtractTemplateParamsBytes(
 					let paramName = if poolIdx >= 0 {
 						internPool[poolIdx]
 					} else {
-						let s = String.FromBytes(bytes[nameStart..nameEnd])
+						let s = src.Slice(nameStart, nameEnd)
 						if internPool.Len() < 16 {
 							internPool.Push(s)
 						}
@@ -335,7 +338,7 @@ fun ExtractTemplateParamsBytes(
 						let paramName = if poolIdx >= 0 {
 							internPool[poolIdx]
 						} else {
-							let s = String.FromBytes(bytes[nameStart..nameEnd])
+							let s = src.Slice(nameStart, nameEnd)
 							if internPool.Len() < 16 {
 								internPool.Push(s)
 							}
@@ -364,6 +367,7 @@ fun ExtractTemplateParamsBytes(
 }
 
 fun FinalizePendingQueryBytes(
+	src: String,
 	name: String,
 	kind: SqlCmdKind,
 	bytes: Slice[U8],
@@ -385,9 +389,8 @@ fun FinalizePendingQueryBytes(
 	if out.Len() >= limits.maxQueries {
 		return .Err(OrmError.LimitExceeded("query count exceeds maxQueries (" + limits.maxQueries.ToString() + ")"))
 	}
-	let bodySlice = bytes[ts..te]
-	let paramNames = try ExtractTemplateParamsBytes(bodySlice, limits, internPool)
-	let trimmed = String.FromBytes(bodySlice)
+	let paramNames = try ExtractTemplateParamsBytes(src, bytes, ts, te, limits, internPool)
+	let trimmed = src.Slice(ts, te)
 	seenNames.Set(name, true)
 	out.Push(ParsedSqlQuery{
 		name: name
@@ -407,7 +410,14 @@ pub fun ParseSqlQueriesInto(sqlFileText: String, limits: OrmLimits, out: List[Pa
 	if n > limits.maxSqlFileBytes {
 		return .Err(OrmError.LimitExceeded("SQL file size " + n.ToString() + " exceeds maxSqlFileBytes (" + limits.maxSqlFileBytes.ToString() + ")"))
 	}
-	let seenNames = Map[String, Bool].New()
+	let estRaw = n / 64 + 4
+	let estCap = if estRaw > limits.maxQueries {
+		limits.maxQueries
+	} else {
+		estRaw
+	}
+	out.Reserve(estCap)
+	let seenNames = Map[String, Bool].WithCapacity(estCap)
 	let internPool = List[String].WithCapacity(16)
 	var hasCurrent = false
 	var currentName = ""
@@ -421,11 +431,12 @@ pub fun ParseSqlQueriesInto(sqlFileText: String, limits: OrmLimits, out: List[Pa
 			if lineEnd > lineStart && bytes[lineEnd - 1] == b'\r' {
 				lineEnd -= 1
 			}
-			let maybeHeader = try TryParseHeaderLine(bytes, lineStart, lineEnd)
+			let maybeHeader = try TryParseHeaderLine(sqlFileText, bytes, lineStart, lineEnd)
 			match maybeHeader {
 				.Some(hdr) => {
 					if hasCurrent {
 						try FinalizePendingQueryBytes(
+							sqlFileText,
 							currentName,
 							currentKind,
 							bytes,
@@ -449,7 +460,18 @@ pub fun ParseSqlQueriesInto(sqlFileText: String, limits: OrmLimits, out: List[Pa
 		i += 1
 	}
 	if hasCurrent {
-		try FinalizePendingQueryBytes(currentName, currentKind, bytes, bodyStart, n, seenNames, internPool, limits, out)
+		try FinalizePendingQueryBytes(
+			sqlFileText,
+			currentName,
+			currentKind,
+			bytes,
+			bodyStart,
+			n,
+			seenNames,
+			internPool,
+			limits,
+			out,
+		)
 	}
 	.Ok(.())
 }
@@ -461,320 +483,13 @@ pub fun ParseSqlQueries(sqlFileText: String) -> List[ParsedSqlQuery] ! OrmError 
 
 /// Parses all named queries from `sqlFileText`, enforcing `limits` before allocating buffers.
 pub fun ParseSqlQueriesWithLimits(sqlFileText: String, limits: OrmLimits) -> List[ParsedSqlQuery] ! OrmError {
-	let out = List[ParsedSqlQuery].WithCapacity(16)
+	let estRaw = sqlFileText.Len() / 64 + 4
+	let estCap = if estRaw > limits.maxQueries {
+		limits.maxQueries
+	} else {
+		estRaw
+	}
+	let out = List[ParsedSqlQuery].WithCapacity(if estCap > 16 { estCap } else { 16 })
 	try ParseSqlQueriesInto(sqlFileText, limits, out)
 	.Ok(out)
-}
-
-/// Compiles `q` into caller-provided reusable `outSql` UTF-8 bytes and `outParams` buffers
-/// using default `OrmLimits`.
-pub fun CompileSqlQueryInto(
-	q: ParsedSqlQuery,
-	dialect: db.DbDialect,
-	boundParams: Map[String, db.DbValue],
-	outSql: List[U8],
-	outParams: List[sql_builder.SqlParam],
-) -> Unit ! OrmError {
-	CompileSqlQueryIntoWithLimits(q, dialect, boundParams, OrmLimits.Default(), outSql, outParams)
-}
-
-/// Compiles `q` into caller-provided reusable `outSql` UTF-8 bytes and `outParams` buffers
-/// while enforcing `limits`.
-///
-/// Clears `outSql` and `outParams` before writing so callers can reuse buffers with zero heap
-/// allocations on repeated calls (for queries with up to 8 declared parameters).
-pub fun CompileSqlQueryIntoWithLimits(
-	q: ParsedSqlQuery,
-	dialect: db.DbDialect,
-	boundParams: Map[String, db.DbValue],
-	limits: OrmLimits,
-	outSql: List[U8],
-	outParams: List[sql_builder.SqlParam],
-) -> Unit ! OrmError {
-	outSql.Clear()
-	outParams.Clear()
-	try limits.Validate()
-	let bytes = q.sqlTemplate.Bytes()
-	let n = bytes.Len()
-	if n == 0 {
-		return .Err(OrmError.InvalidSqlTemplate("query '" + q.name + "' has empty SQL template"))
-	}
-	if n > limits.maxSqlFileBytes {
-		return .Err(OrmError.LimitExceeded("SQL template exceeds maxSqlFileBytes"))
-	}
-	let isPostgres = match dialect {
-		.Postgres => true
-		_ => false
-	}
-	// Stack-resident PostgreSQL `$N` slot table for up to 8 declared params (0 heap allocs).
-	var pgSlot0: I64 = 0
-	var pgSlot1: I64 = 0
-	var pgSlot2: I64 = 0
-	var pgSlot3: I64 = 0
-	var pgSlot4: I64 = 0
-	var pgSlot5: I64 = 0
-	var pgSlot6: I64 = 0
-	var pgSlot7: I64 = 0
-	var pgIndexOpt: ?Map[String, I64] = .None
-	var seenDeclaredMask: U64 = 0u64
-
-	var segStart: I64 = 0
-	var i: I64 = 0
-	for i < n {
-		let b = bytes[i]
-		// Fast skip for spaces/newlines (< '"') and letters/operators (> ':' except '`').
-		if (b > b':' && b != b'`') || b < b'"' {
-			i += 1
-			continue
-		}
-		// Single-line comment
-		if b == b'-' && i + 1 < n && bytes[i + 1] == b'-' {
-			i += 2
-			for i < n && bytes[i] != b'\n' {
-				i += 1
-			}
-			continue
-		}
-		// Block comment (nested)
-		if b == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-			i += 2
-			var depth: I64 = 1
-			for i < n && depth > 0 {
-				if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-					depth += 1
-					i += 2
-				} else if bytes[i] == b'*' && i + 1 < n && bytes[i + 1] == b'/' {
-					depth -= 1
-					i += 2
-				} else {
-					i += 1
-				}
-			}
-			if depth > 0 {
-				return .Err(OrmError.InvalidSqlTemplate("unclosed block comment /* in query '" + q.name + "'"))
-			}
-			continue
-		}
-		// Single-quoted string
-		if b == b'\'' {
-			i += 1
-			var closed = false
-			for i < n {
-				if bytes[i] == b'\'' {
-					if i + 1 < n && bytes[i + 1] == b'\'' {
-						i += 2
-						continue
-					}
-					closed = true
-					i += 1
-					break
-				}
-				i += 1
-			}
-			if !closed {
-				return .Err(OrmError.InvalidSqlTemplate("unclosed single-quoted string in query '" + q.name + "'"))
-			}
-			continue
-		}
-		// Double-quoted identifier
-		if b == b'"' {
-			i += 1
-			var closed = false
-			for i < n {
-				if bytes[i] == b'"' {
-					if i + 1 < n && bytes[i + 1] == b'"' {
-						i += 2
-						continue
-					}
-					closed = true
-					i += 1
-					break
-				}
-				i += 1
-			}
-			if !closed {
-				return .Err(OrmError.InvalidSqlTemplate("unclosed double-quoted identifier in query '" + q.name + "'"))
-			}
-			continue
-		}
-		// Backtick-quoted identifier
-		if b == b'`' {
-			i += 1
-			var closed = false
-			for i < n {
-				if bytes[i] == b'`' {
-					if i + 1 < n && bytes[i + 1] == b'`' {
-						i += 2
-						continue
-					}
-					closed = true
-					i += 1
-					break
-				}
-				i += 1
-			}
-			if !closed {
-				return .Err(OrmError.InvalidSqlTemplate("unclosed backtick-quoted identifier in query '" + q.name + "'"))
-			}
-			continue
-		}
-		// PostgreSQL type cast '::'
-		if b == b':' && i + 1 < n && bytes[i + 1] == b':' {
-			i += 2
-			continue
-		}
-		// Named parameter :paramName
-		if b == b':' && i + 1 < n && IsIdentStartByte(bytes[i + 1]) {
-			if i > segStart {
-				outSql.AppendSlice(bytes[segStart..i])
-			}
-			let nameStart = i + 1
-			var nameEnd = nameStart + 1
-			for nameEnd < n && IsIdentContByte(bytes[nameEnd]) {
-				nameEnd += 1
-			}
-			let declIdx = FindParamNameRange(q.paramNames, bytes, nameStart, nameEnd)
-			let paramName = if declIdx >= 0 {
-				q.paramNames[declIdx]
-			} else {
-				String.FromBytes(bytes[nameStart..nameEnd])
-			}
-			let boundVal = match boundParams.Get(paramName) {
-				.Some(v) => v
-				.None => return .Err(OrmError.InvalidSqlTemplate("missing bound parameter '" + paramName + "' for query '" + q.name + "'"))
-			}
-			if declIdx >= 0 && declIdx < 64 {
-				seenDeclaredMask = seenDeclaredMask | (1u64 << (declIdx as U64))
-			}
-			if isPostgres {
-				if declIdx >= 0 && declIdx < 8 {
-					let existingSlot = match declIdx {
-						0 => pgSlot0
-						1 => pgSlot1
-						2 => pgSlot2
-						3 => pgSlot3
-						4 => pgSlot4
-						5 => pgSlot5
-						6 => pgSlot6
-						_ => pgSlot7
-					}
-					if existingSlot > 0 {
-						AppendPgPlaceholderBytes(outSql, existingSlot)
-					} else {
-						if outParams.Len() >= limits.maxParams {
-							return .Err(OrmError.LimitExceeded("compiled parameter count exceeds maxParams (" + limits.maxParams.ToString() + ")"))
-						}
-						let newIdx = outParams.Len() + 1
-						match declIdx {
-							0 => {
-								pgSlot0 = newIdx
-							}
-							1 => {
-								pgSlot1 = newIdx
-							}
-							2 => {
-								pgSlot2 = newIdx
-							}
-							3 => {
-								pgSlot3 = newIdx
-							}
-							4 => {
-								pgSlot4 = newIdx
-							}
-							5 => {
-								pgSlot5 = newIdx
-							}
-							6 => {
-								pgSlot6 = newIdx
-							}
-							_ => {
-								pgSlot7 = newIdx
-							}
-						}
-						outParams.Push(boundVal.ToSqlParam())
-						AppendPgPlaceholderBytes(outSql, newIdx)
-					}
-				} else {
-					let existingIdx = match pgIndexOpt {
-						.Some(pgIndex) => pgIndex.Get(paramName) ?? -1
-						.None => -1
-					}
-					if existingIdx >= 0 {
-						AppendPgPlaceholderBytes(outSql, existingIdx)
-					} else {
-						if outParams.Len() >= limits.maxParams {
-							return .Err(OrmError.LimitExceeded("compiled parameter count exceeds maxParams (" + limits.maxParams.ToString() + ")"))
-						}
-						let newIdx = outParams.Len() + 1
-						match pgIndexOpt {
-							.Some(pgIndex) => {
-								pgIndex.Set(paramName, newIdx)
-							}
-							.None => {
-								let pgIndex = Map[String, I64].New()
-								pgIndex.Set(paramName, newIdx)
-								pgIndexOpt = .Some(pgIndex)
-							}
-						}
-						outParams.Push(boundVal.ToSqlParam())
-						AppendPgPlaceholderBytes(outSql, newIdx)
-					}
-				}
-			} else {
-				if outParams.Len() >= limits.maxParams {
-					return .Err(OrmError.LimitExceeded("compiled parameter count exceeds maxParams (" + limits.maxParams.ToString() + ")"))
-				}
-				outParams.Push(boundVal.ToSqlParam())
-				outSql.Push(b'?')
-			}
-			i = nameEnd
-			segStart = nameEnd
-			continue
-		}
-		i += 1
-	}
-	if segStart < n {
-		outSql.AppendSlice(bytes[segStart..n])
-	}
-	// Ensure every declared paramName in q.paramNames was provided in boundParams.
-	var pi: I64 = 0
-	let declLen = q.paramNames.Len()
-	for pi < declLen {
-		if pi < 64 && (seenDeclaredMask & (1u64 << (pi as U64))) != 0u64 {
-			pi += 1
-			continue
-		}
-		let required = q.paramNames[pi]
-		if !boundParams.Has(required) {
-			return .Err(OrmError.InvalidSqlTemplate("missing bound parameter '" + required + "' for query '" + q.name + "'"))
-		}
-		pi += 1
-	}
-	.Ok(.())
-}
-
-/// Compiles `q` into dialect-specific parameterized SQL using default `OrmLimits`.
-///
-/// PostgreSQL emits `$1`, `$2`, ... (reusing indices for repeated `:param` names);
-/// MySQL and SQLite emit `?` (binding values in occurrence order).
-pub fun CompileSqlQuery(
-	q: ParsedSqlQuery,
-	dialect: db.DbDialect,
-	boundParams: Map[String, db.DbValue],
-) -> sql_builder.BuiltSql ! OrmError {
-	CompileSqlQueryWithLimits(q, dialect, boundParams, OrmLimits.Default())
-}
-
-/// Compiles `q` into dialect-specific parameterized SQL while enforcing `limits`.
-pub fun CompileSqlQueryWithLimits(
-	q: ParsedSqlQuery,
-	dialect: db.DbDialect,
-	boundParams: Map[String, db.DbValue],
-	limits: OrmLimits,
-) -> sql_builder.BuiltSql ! OrmError {
-	let sqlCap = q.sqlTemplate.Len() + 32
-	let outSql = List[U8].WithCapacity(if sqlCap > 64 { sqlCap } else { 64 })
-	let outParams = List[sql_builder.SqlParam].WithCapacity(q.paramNames.Len() + 4)
-	try CompileSqlQueryIntoWithLimits(q, dialect, boundParams, limits, outSql, outParams)
-	.Ok(sql_builder.BuiltSql{ sql: String.FromBytes(outSql.AsSlice()); params: outParams })
 }

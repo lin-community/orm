@@ -1,0 +1,326 @@
+//! Fluent `QueryWrapper` backed by `sql_builder` types with strict allowlist sorting and full-table write guards.
+
+import db
+import sql_builder
+
+const MAX_WRAPPER_SQL_BYTES: I64 = 262144
+
+enum WrapperOp {
+	Eq
+	Ne
+	Lt
+	Lte
+	Gt
+	Gte
+	Like
+	IsNull
+	IsNotNull
+	In
+}
+
+/// Compact internal predicate representation avoiding `sql_builder.Cond`'s embedded `SelectBuilder` size.
+struct WrapperCond {
+	op: WrapperOp
+	col: String
+	val: sql_builder.SqlParam = .Null
+	inVals: ?List[sql_builder.SqlParam] = .None
+}
+
+fun CloneWrapperList[T](items: List[T]) -> List[T] {
+	let out = List[T].WithCapacity(items.Len())
+	out.AppendSlice(items.AsSlice())
+	out
+}
+
+fun AppendWrapperOpt[T](items: ?List[T], val: T) -> ?List[T] {
+	match items {
+		.None => {
+			let out = List[T].WithCapacity(4)
+			out.Push(val)
+			.Some(out)
+		}
+		.Some(xs) => {
+			let out = List[T].WithCapacity(xs.Len() + 1)
+			out.AppendSlice(xs.AsSlice())
+			out.Push(val)
+			.Some(out)
+		}
+	}
+}
+
+fun IsAllowedColumn(col: String, allowed: Slice[String]) -> Bool {
+	let n = allowed.Len()
+	var i: I64 = 0
+	for i < n {
+		if allowed[i] == col {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun SqlParamEqual(a: sql_builder.SqlParam, b: sql_builder.SqlParam) -> Bool {
+	match a {
+		.Null => match b {
+			.Null => true
+			_ => false
+		}
+		.Bool(x) => match b {
+			.Bool(y) => x == y
+			_ => false
+		}
+		.Int(x) => match b {
+			.Int(y) => x == y
+			_ => false
+		}
+		.Float(x) => match b {
+			.Float(y) => x == y
+			_ => false
+		}
+		.Text(x) => match b {
+			.Text(y) => x == y
+			_ => false
+		}
+		.Bytes(x) => match b {
+			.Bytes(y) => {
+				if x.Len() != y.Len() {
+					return false
+				}
+				var i: I64 = 0
+				for i < x.Len() {
+					if x[i] != y[i] {
+						return false
+					}
+					i += 1
+				}
+				true
+			}
+			_ => false
+		}
+	}
+}
+
+@NoGC
+fun IdentMatchesScopeColBytes(ident: Slice[U8], scopeCol: Slice[U8]) -> Bool {
+	let n = ident.Len()
+	let m = scopeCol.Len()
+	if n == m {
+		var i: I64 = 0
+		for i < n {
+			if ident[i] != scopeCol[i] {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
+	if n > m && ident[n - m - 1] == b'.' {
+		let off = n - m
+		var i: I64 = 0
+		for i < m {
+			if ident[off + i] != scopeCol[i] {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
+	false
+}
+
+fun IdentMatchesScopeCol(ident: String, scopeCol: String) -> Bool {
+	IdentMatchesScopeColBytes(ident.Bytes(), scopeCol.Bytes())
+}
+
+@NoGC
+fun IsBlankBytes(bytes: Slice[U8]) -> Bool {
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		if !IsAsciiSpace(bytes[i]) {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+@Inline
+@NoGC
+fun DialectQuoteByte(dialect: db.DbDialect) -> U8 {
+	match dialect {
+		.Mysql => b'`'
+		_ => b'"'
+	}
+}
+
+@Inline
+@NoGC
+fun DialectIsPostgres(dialect: db.DbDialect) -> Bool {
+	match dialect {
+		.Postgres => true
+		_ => false
+	}
+}
+
+/// Finds an optional `.` byte index in an already-validated SQL identifier (`-1` if none).
+@NoGC
+fun FindValidatedDotPos(bytes: Slice[U8]) -> I64 {
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		if bytes[i] == b'.' {
+			return i
+		}
+		i += 1
+	}
+	-1
+}
+
+/// Appends a pre-validated SQL identifier (`[A-Za-z_][A-Za-z0-9_]*` with at most one `.`)
+/// dialect-quoted directly into `out`.
+fun AppendValidatedIdent(out: List[U8], quote: U8, name: String) {
+	let bytes = name.Bytes()
+	let dotPos = FindValidatedDotPos(bytes)
+	if dotPos < 0 {
+		out.Push(quote)
+		out.AppendSlice(bytes)
+		out.Push(quote)
+	} else {
+		out.Push(quote)
+		out.AppendSlice(bytes[0..dotPos])
+		out.Push(quote)
+		out.Push(b'.')
+		out.Push(quote)
+		out.AppendSlice(bytes[dotPos + 1..bytes.Len()])
+		out.Push(quote)
+	}
+}
+
+/// Appends a non-negative 64-bit integer in ASCII decimal directly into `out`.
+fun AppendNonNegI64Bytes(out: List[U8], value: I64) {
+	if value < 10 {
+		out.Push((b'0' as I64 + value) as U8)
+		return
+	}
+	if value < 100 {
+		let tens = value / 10
+		out.Push((b'0' as I64 + tens) as U8)
+		out.Push((b'0' as I64 + (value - tens * 10)) as U8)
+		return
+	}
+	if value < 1000 {
+		let hundreds = value / 100
+		let rem = value - hundreds * 100
+		let tens = rem / 10
+		out.Push((b'0' as I64 + hundreds) as U8)
+		out.Push((b'0' as I64 + tens) as U8)
+		out.Push((b'0' as I64 + (rem - tens * 10)) as U8)
+		return
+	}
+	let s = value.ToString()
+	out.AppendSlice(s.Bytes())
+}
+
+/// Appends a bound parameter to `outParams` and its dialect placeholder into `outSql`.
+fun AppendWrapperParam(
+	outSql: List[U8],
+	outParams: List[sql_builder.SqlParam],
+	isPostgres: Bool,
+	maxParams: I64,
+	param: sql_builder.SqlParam,
+) -> Unit ! OrmError {
+	if outParams.Len() >= maxParams {
+		return .Err(OrmError.LimitExceeded("parameter count exceeds maxParams (" + maxParams.ToString() + ")"))
+	}
+	outParams.Push(param)
+	if isPostgres {
+		AppendPgPlaceholderBytes(outSql, outParams.Len())
+	} else {
+		outSql.Push(b'?')
+	}
+	.Ok(.())
+}
+
+/// Renders a single pre-validated `WrapperCond` directly into `outSql` and `outParams`.
+fun AppendWrapperCond(
+	outSql: List[U8],
+	outParams: List[sql_builder.SqlParam],
+	quote: U8,
+	isPostgres: Bool,
+	maxParams: I64,
+	cond: WrapperCond,
+) -> Unit ! OrmError {
+	match cond.op {
+		.Eq => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" = ")
+			try AppendWrapperParam(outSql, outParams, isPostgres, maxParams, cond.val)
+		}
+		.Ne => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" <> ")
+			try AppendWrapperParam(outSql, outParams, isPostgres, maxParams, cond.val)
+		}
+		.Lt => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" < ")
+			try AppendWrapperParam(outSql, outParams, isPostgres, maxParams, cond.val)
+		}
+		.Lte => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" <= ")
+			try AppendWrapperParam(outSql, outParams, isPostgres, maxParams, cond.val)
+		}
+		.Gt => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" > ")
+			try AppendWrapperParam(outSql, outParams, isPostgres, maxParams, cond.val)
+		}
+		.Gte => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" >= ")
+			try AppendWrapperParam(outSql, outParams, isPostgres, maxParams, cond.val)
+		}
+		.Like => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" LIKE ")
+			try AppendWrapperParam(outSql, outParams, isPostgres, maxParams, cond.val)
+		}
+		.IsNull => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" IS NULL")
+		}
+		.IsNotNull => {
+			AppendValidatedIdent(outSql, quote, cond.col)
+			outSql.AppendSlice(b" IS NOT NULL")
+		}
+		.In => {
+			match cond.inVals {
+				.None => {
+					outSql.AppendSlice(b"1 = 0")
+				}
+				.Some(values) => {
+					let n = values.Len()
+					if n == 0 {
+						outSql.AppendSlice(b"1 = 0")
+					} else {
+						AppendValidatedIdent(outSql, quote, cond.col)
+						outSql.AppendSlice(b" IN (")
+						var i: I64 = 0
+						for i < n {
+							if i > 0 {
+								outSql.AppendSlice(b", ")
+							}
+							try AppendWrapperParam(outSql, outParams, isPostgres, maxParams, values[i])
+							i += 1
+						}
+						outSql.Push(b')')
+					}
+				}
+			}
+		}
+	}
+	.Ok(.())
+}

@@ -24,14 +24,26 @@ fun TableDdlFor(tableName: String, dialect: sql_builder.Dialect) -> String {
 	if tableName == DEFAULT_MIGRATIONS_TABLE {
 		return sql_builder.MigrationsTableDdl(dialect)
 	}
+	let sb = StringBuilder.WithCapacity(tableName.Len() + 168)
+	sb.Append("CREATE TABLE IF NOT EXISTS ")
 	match dialect {
-		.Postgres => "CREATE TABLE IF NOT EXISTS \"" + tableName +
-			"\" (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-		.Mysql => "CREATE TABLE IF NOT EXISTS `" + tableName +
-			"` (version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(64) NOT NULL, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)"
-		.Sqlite => "CREATE TABLE IF NOT EXISTS \"" + tableName +
-			"\" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)"
+		.Postgres => {
+			sb.Append("\"")
+			sb.Append(tableName)
+			sb.Append("\" (version BIGINT PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+		}
+		.Mysql => {
+			sb.Append("`")
+			sb.Append(tableName)
+			sb.Append("` (version BIGINT PRIMARY KEY, name VARCHAR(255) NOT NULL, checksum VARCHAR(64) NOT NULL, applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+		}
+		.Sqlite => {
+			sb.Append("\"")
+			sb.Append(tableName)
+			sb.Append("\" (version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+		}
 	}
+	sb.Build()
 }
 
 def SchemaMigrator {
