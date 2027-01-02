@@ -1,97 +1,48 @@
-# Lin Programming Language — LLM Reference (lin 0.21.0)
+# orm (Lin Programming Language)
 
-> Auto-generated directly from the compiler's embedded prelude SSOT and source ASTs (`lin doc --format llms`).
+> Pure-Lin (`[pure]`, zero reflection, zero FFI) L2 compile-time ORM combining MyBatis-Plus entity codegen (`std.gen`), `sqlc` SQL-First templates, fluent `QueryWrapper`, `db.ConnectionPool` sessions, N+1-free preloading, and transactional schema migrations (`v0.1.9`, `Lin >=0.22.0`, Apache-2.0).
 
-## Syntax & Anti-Hallucination Quick Reference
-- **Declarations**: `fun Name(a: I64, b: String) -> I64 { ... }`, `let x = 1` (immutable), `var y = 2` (mutable), `const N = 10`. Visibility: `pub`, `internal`, or private by default. No `fn`, `mut`, `:=`, or mandatory semicolons.
-- **Methods & Traits**: `def Point { pub fun Len(self) -> F64 { ... }; pub fun Move(var self, dx: F64) { ... } }` and `def Point: ToString { ... }` (use `def`, NOT `impl`).
-- **Types & Generics**: `I8/I16/I32/I64/I128/ISize`, `U8/U16/U32/U64/U128/USize`, `F16/F32/F64`, `Bool`, `Char`, `String`, `Unit` (`F16`/`I128`/`U128` are non-FFI-safe across `@Extern`/`@Export`). Generics use brackets: `List[T]`, `Map[K, V]`, `Set[T]`, `?T` (`Option[T]`), `T ! E` (`Result[T, E]`), `^T` (heap ref), `*T` (unsafe raw ptr).
-- **Literals & Strings**: list `[1, 2]`, map `["k": 1]`, empty map `[:]`, struct `Point{ x: 1; y: 2 }` (separate inline fields with `;` or newlines, NOT `,`), byte literal `b'a'`, string interpolation `"hi ${name}"`, multiline indent-stripped `"""..."""` (content begins on next line), and raw strings `#"no "escape""#` / `#"""..."""#`.
-- **Control Flow**: `if cond { ... } else { ... }`, `if let .Some(v) = opt { ... }`, `for x in xs { ... }`, `for cond { ... }` (NO `while` keyword), `match v { .Ok(x) => x; .Err(e) => ... }`, `defer { ... }`.
-- **Error Handling**: `Result[T, E]` is written `T ! E` with `.Ok(v)` / `.Err(e)`. Propagate errors with prefix `try expr` (NOT postfix `?`). Coalesce `?T` with `opt ?? fallback`.
-- **Concurrency**: `let tk = spawn { ... }; tk.Join()`, `Channel[T].New(cap)` (`ch <- v`, `<-ch`), `Mutex[T].New(init)` (`.With[R]((st) => ...)` / `.Get()` / `.Set(v)`).
-- **Attributes & Testing**: `@Test fun TestFoo(t: ^testing.Test)`, `@Bench fun BenchFoo(b: ^testing.Bench)`, `@Derive(.Ord, .ToString)`, `@When(BuildTarget.OS == .Windows)`, `@file:When(...)`, `@Embed("file")`, `@Extern("sym", abi: "c")`.
-- **Machine-Readable CLI**: `lin check --format json`, `lin build --format json`, `lin test --format json`, `lin inspect --format json`, `lin targets --format json`, `lin doc --format llms`, `lin mcp`.
+- Repository: https://github.com/lin-community/orm
+- Architecture: docs/ARCHITECTURE.md
+- Roadmap: docs/ROADMAP.md
+- Version: 0.1.9 (`Lin >= 0.22.0`)
+- License: Apache-2.0
+- Dependencies: `lin-community/db >=0.2.0`, `lin-community/sql-builder >=0.1.0`, `lin-community/gen-kit >=0.1.0`
 
-## Module `src` [Requires: `HAS_FS`]
-Compile-time custom attributes for MyBatis-Plus style zero-reflection entity mapping.
-- `pub struct Table { pub name: String }` — Marks a struct as an ORM entity mapped to a database table.
-- `pub struct Id { pub column: String pub autoIncrement: Bool }` — Marks a struct field as the primary key column of an entity.
-- `pub struct Column { pub name: String pub insertable: Bool pub updatable: Bool }` — Configures the database column name and write flags for an entity field.
-- `pub struct SoftDelete { pub column: String pub deletedValue: I64 pub activeValue: I64 }` — Marks a struct field as the soft-delete flag column (`deletedValue` on delete, `activeValue` on read).
-- `pub struct Version { pub column: String }` — Marks an integer struct field as the optimistic-locking version column.
-- `pub fun GenerateOrmFromSnapshot(snap: gen.Snapshot, dialect: db.DbDialect) -> gen.GenOutput` — Generates MyBatis-Plus style ORM helper files from a `std.gen.Snapshot`.
-- `pub enum OrmErrorKind { InvalidAnnotation InvalidSqlTemplate UnsafeQuery OptimisticLockConflict NotFound Db LimitExceeded }` — Classification of errors returned by `lin-community/orm`.
-- `pub fun OrmErrorKind.ToString(self) -> String`
-- `pub fun OrmErrorKind.Eq(self, other: OrmErrorKind) -> Bool`
-- `pub struct OrmError { pub kind: OrmErrorKind pub message: String }` — Structured error returned by ORM query builders, SQL-template tools, and execution helpers.
-- `pub fun OrmError.New(kind: OrmErrorKind, message: String) -> OrmError` — Constructs an `OrmError` with an explicit kind and message.
-- `pub fun OrmError.InvalidAnnotation(message: String) -> OrmError` — Constructs an `InvalidAnnotation` error.
-- `pub fun OrmError.InvalidSqlTemplate(message: String) -> OrmError` — Constructs an `InvalidSqlTemplate` error.
-- `pub fun OrmError.UnsafeQuery(message: String) -> OrmError` — Constructs an `UnsafeQuery` error.
-- `pub fun OrmError.OptimisticLockConflict(message: String) -> OrmError` — Constructs an `OptimisticLockConflict` error.
-- `pub fun OrmError.NotFound(message: String) -> OrmError` — Constructs a `NotFound` error.
-- `pub fun OrmError.Db(message: String) -> OrmError` — Constructs a `Db` error.
-- `pub fun OrmError.LimitExceeded(message: String) -> OrmError` — Constructs a `LimitExceeded` error.
-- `pub fun OrmError.FromDb(err: db.DbError) -> OrmError` — Wraps a `db.DbError` into an `OrmError`, mapping `.NotFound` and `.LimitExceeded`.
-- `pub fun OrmError.FromSqlBuilder(err: sql_builder.SqlBuilderError) -> OrmError` — Wraps a `sql_builder.SqlBuilderError` into an `OrmError`.
-- `pub fun OrmError.ToString(self) -> String`
-- `pub struct OrmLimits { pub maxSqlFileBytes: I64 pub maxQueries: I64 pub maxParams: I64 pub maxPageSize: I64 pub maxConditions: I64 pub maxColumns: I64 pub maxEntities: I64 }` — Pre-allocation and structural safety budgets enforced across ORM operations.
-- `pub fun OrmLimits.Default() -> OrmLimits` — Returns default safety budgets.
-- `pub fun OrmLimits.Validate(self) -> Result[Unit,OrmError]` — Validates that every configured budget is strictly positive.
-- `pub fun CheckIdent(name: String) -> Result[Unit,OrmError]` — Strictly validates a SQL table or column identifier against `[A-Za-z_][A-Za-z0-9_]*`
-- `pub fun CheckSimpleIdent(name: String, label: String) -> Result[Unit,OrmError]` — Validates a single unqualified identifier `[A-Za-z_][A-Za-z0-9_]*` (length <= 128 bytes).
-- `pub fun CheckOptimisticLock(res: db.ExecResult, entityName: String) -> Result[Unit,OrmError]` — Verifies an optimistic-lock `UPDATE`/`DELETE` affected at least one row.
-- `pub struct PageRequest { pub pageNum: I64 pub pageSize: I64 pub orderBy: String pub desc: Bool }` — Request parameters for paginated SQL queries.
-- `pub fun PageRequest.New(pageNum: I64, pageSize: I64) -> PageRequest` — Constructs a `PageRequest` for 1-based `pageNum` and `pageSize`.
-- `pub fun PageRequest.WithOrder(self, orderBy: String, desc: Bool) -> PageRequest` — Returns a copy with `orderBy` and `desc` set (must still be allowlist-validated on build).
-- `pub fun PageRequest.Normalize(self, limits: OrmLimits) -> Result[PageRequest,OrmError]` — Validates and normalizes `pageNum`/`pageSize` against `limits.maxPageSize`.
-- `pub fun PageRequest.Offset(self) -> I64` — Returns the zero-based SQL `OFFSET` corresponding to `pageNum` and `pageSize`.
-- `pub fun PageRequest.Limit(self) -> I64` — Returns the SQL `LIMIT` corresponding to `pageSize`.
-- `pub struct PageResult[T] { pub rows: List[T] pub total: I64 pub pageNum: I64 pub pageSize: I64 }` — Paginated query result envelope carrying rows and total count.
-- `pub fun PageResult.New(rows: List[T], total: I64, pageNum: I64, pageSize: I64) -> PageResult[T]` — Constructs a `PageResult[T]`.
-- `pub fun PageResult.Empty(pageNum: I64, pageSize: I64) -> PageResult[T]` — Constructs an empty `PageResult[T]` for the given page request values.
-- `pub fun PageResult.TotalPages(self) -> I64` — Computes the total number of pages using ceiling division.
-- `pub fun PageResult.HasNext(self) -> Bool` — Returns `true` when another page exists after `self.pageNum`.
-- `pub fun PageResult.HasPrev(self) -> Bool` — Returns `true` when a previous page exists before `self.pageNum`.
-- `pub fun PageResult.IsEmpty(self) -> Bool` — Returns `true` when this page contains no rows.
-- `pub fun GenerateSqlcModule(queries: List[ParsedSqlQuery], moduleName: String) -> Result[String,OrmError]` — Generates a deterministic Lin source module containing strongly typed parameter structs,
-- `pub enum SqlCmdKind { One Many Exec }` — Execution cardinality annotation for a `sqlc` named SQL query.
-- `pub fun SqlCmdKind.ToString(self) -> String`
-- `pub fun SqlCmdKind.Eq(self, other: SqlCmdKind) -> Bool`
-- `pub struct ParsedSqlQuery { pub name: String pub kind: SqlCmdKind pub sqlTemplate: String pub paramNames: List[String] }` — Parsed named SQL template extracted from a `.sql` file.
-- `pub fun ParseSqlQueries(sqlFileText: String) -> Result[List[ParsedSqlQuery],OrmError]` — Parses all named queries from `sqlFileText` using default `OrmLimits`.
-- `pub fun ParseSqlQueriesWithLimits(sqlFileText: String, limits: OrmLimits) -> Result[List[ParsedSqlQuery],OrmError]` — Parses all named queries from `sqlFileText`, enforcing `limits` before allocating buffers.
-- `pub fun CompileSqlQuery(q: ParsedSqlQuery, dialect: db.DbDialect, boundParams: Map[String,db.DbValue]) -> Result[sql_builder.BuiltSql,OrmError]` — Compiles `q` into dialect-specific parameterized SQL using default `OrmLimits`.
-- `pub fun CompileSqlQueryWithLimits(q: ParsedSqlQuery, dialect: db.DbDialect, boundParams: Map[String,db.DbValue], limits: OrmLimits) -> Result[sql_builder.BuiltSql,OrmError]` — Compiles `q` into dialect-specific parameterized SQL while enforcing `limits`.
-- `pub struct QueryWrapper { /* private fields */ }` — Immutable fluent query wrapper targeting a single SQL table.
-- `pub fun QueryWrapper.New(table: String) -> QueryWrapper` — Creates a new `QueryWrapper` targeting `table`.
-- `pub fun QueryWrapper.WithLimits(self, limits: OrmLimits) -> QueryWrapper` — Overrides the safety budgets enforced when building SQL.
-- `pub fun QueryWrapper.Select(self, columns: List[String]) -> QueryWrapper` — Replaces the projected column list (`SELECT *` when empty).
-- `pub fun QueryWrapper.Set(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper` — Appends a single `column = value` assignment used by `BuildUpdate`.
-- `pub fun QueryWrapper.SetInt(self, col: String, val: I64) -> QueryWrapper` — Appends a `column = int` assignment used by `BuildUpdate`.
-- `pub fun QueryWrapper.SetText(self, col: String, val: String) -> QueryWrapper` — Appends a `column = text` assignment used by `BuildUpdate`.
-- `pub fun QueryWrapper.SetBool(self, col: String, val: Bool) -> QueryWrapper` — Appends a `column = bool` assignment used by `BuildUpdate`.
-- `pub fun QueryWrapper.SetNull(self, col: String) -> QueryWrapper` — Appends a `column = NULL` assignment used by `BuildUpdate`.
-- `pub fun QueryWrapper.WithSoftDelete(self, col: String, activeVal: I64) -> QueryWrapper` — Enables soft-delete filtering (`col = activeVal`) on generated `SELECT` / `COUNT` / `UPDATE` / `DELETE`.
-- `pub fun QueryWrapper.Eq(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper` — Appends `col = val`.
-- `pub fun QueryWrapper.EqInt(self, col: String, val: I64) -> QueryWrapper` — Appends `col = int`.
-- `pub fun QueryWrapper.EqText(self, col: String, val: String) -> QueryWrapper` — Appends `col = text`.
-- `pub fun QueryWrapper.Ne(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper` — Appends `col <> val`.
-- `pub fun QueryWrapper.Gt(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper` — Appends `col > val`.
-- `pub fun QueryWrapper.Gte(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper` — Appends `col >= val`.
-- `pub fun QueryWrapper.Lt(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper` — Appends `col < val`.
-- `pub fun QueryWrapper.Lte(self, col: String, val: sql_builder.SqlParam) -> QueryWrapper` — Appends `col <= val`.
-- `pub fun QueryWrapper.Like(self, col: String, pattern: String) -> QueryWrapper` — Appends `col LIKE pattern` (bound as a parameter).
-- `pub fun QueryWrapper.InInts(self, col: String, vals: List[I64]) -> QueryWrapper` — Appends `col IN (vals...)` with each integer bound as a parameter.
-- `pub fun QueryWrapper.IsNull(self, col: String) -> QueryWrapper` — Appends `col IS NULL`.
-- `pub fun QueryWrapper.IsNotNull(self, col: String) -> QueryWrapper` — Appends `col IS NOT NULL`.
-- `pub fun QueryWrapper.OrderByAllowed(self, col: String, desc: Bool, allowed: Slice[String]) -> QueryWrapper` — Validates `col` strictly against `allowed` and sets the `ORDER BY` clause.
-- `pub fun QueryWrapper.Page(self, req: PageRequest) -> QueryWrapper` — Applies pagination (`LIMIT`/`OFFSET`) from `req`.
-- `pub fun QueryWrapper.OrderByPageAllowed(self, req: PageRequest, allowed: Slice[String]) -> QueryWrapper` — Applies pagination from `req` and allowlist-validates `req.orderBy` when non-empty.
-- `pub fun QueryWrapper.BuildSelect(self, dialect: db.DbDialect) -> Result[sql_builder.BuiltSql,OrmError]` — Renders a parameterized `SELECT` statement for `dialect`.
-- `pub fun QueryWrapper.BuildCount(self, dialect: db.DbDialect) -> Result[sql_builder.BuiltSql,OrmError]` — Renders a parameterized `SELECT COUNT(*)` statement matching this wrapper's filters.
-- `pub fun QueryWrapper.BuildUpdate(self, dialect: db.DbDialect) -> Result[sql_builder.BuiltSql,OrmError]` — Renders a parameterized `UPDATE` statement for `dialect`.
-- `pub fun QueryWrapper.BuildDelete(self, dialect: db.DbDialect) -> Result[sql_builder.BuiltSql,OrmError]` — Renders a parameterized `DELETE` statement for `dialect`.
-- `pub fun QueryWrapper.BuildSoftDelete(self, dialect: db.DbDialect, col: String, deletedVal: I64) -> Result[sql_builder.BuiltSql,OrmError]` — Renders a parameterized soft-delete `UPDATE` statement setting `col = deletedVal`.
+## Core Public APIs
 
+- **Errors & Limits (`src/errors.lin`)**: `OrmErrorKind`, `OrmError`, `OrmLimits`, `CheckIdent`, `CheckSimpleIdent`, `CheckOptimisticLock`.
+- **Attributes (`src/attrs.lin`)**: `@Table`, `@Id`, `@Column`, `@SoftDelete`, `@Version`.
+- **QueryWrapper & Pagination (`src/wrapper*.lin`, `src/page.lin`)**: `QueryWrapper` (`Select`, `WithSoftDelete`, `WithTenantInt`, `WithTenantStr`, `WithOptimisticLock`, `Eq*`, `Like`, `InInts`, `InStrings`, `OrderByAllowed`, `Page`, `BuildSelect`/`BuildSelectInto`, `BuildCount`/`BuildCountInto`, `BuildUpdate`/`BuildUpdateInto`, `BuildDelete`/`BuildDeleteInto`, `BuildSoftDelete`), `PageRequest`, `PageResult[T]`.
+- **SQL-First `sqlc` (`src/sqlc_*.lin`)**: `ParseSqlQueries`, `CompileSqlQuery`, `CompileSqlQueryInto`, `GenerateSqlcModule`.
+- **Entity Codegen (`src/codegen*.lin`)**: `GenerateOrmFromSnapshot` (`HAS_FS && HAS_PROCESS`).
+- **Sessions, Preload & Migrate (`src/session.lin`, `src/preload.lin`, `src/migrate.lin`)**: `OrmSession` (`FromDatabase`, `FromPool`, `PoolStats`, `QueryWrapperRows`, `ExecUpdate`, `ExecDelete`, `WithTx`, `Close`), `OrmTx`, `PreloadHasMany`, `PreloadHasManyStr`, `PreloadBelongsTo`, `PreloadBelongsToStr`, `SchemaMigrator` (`EnsureTable`, `PlanPending`, `MigrateUp`, `RollbackSteps`).
+
+## Quick Start
+
+```lin
+import db
+import orm
+
+let allowed: List[String] = ["id", "created_at"]
+let built = try orm.QueryWrapper.New("sys_user")
+	.Select(["id", "user_name"])
+	.WithSoftDelete("del_flag", 0)
+	.EqInt("tenant_id", 42)
+	.OrderByAllowed("created_at", true, allowed.AsSlice())
+	.Page(orm.PageRequest.New(1, 20))
+	.BuildSelect(db.DbDialect.Postgres)
+```
+
+## Measured Benchmarks & Stress (`Lin 0.22.0`, `aarch64-macos`)
+
+- `BenchCompileSqlQueryPostgresInto`: `1.2 us` (`0 B`, `0` allocs)
+- `BenchQueryWrapperSelectInto`: `1.6 us` (`0 B`, `0` allocs)
+- `BenchParseSqlTemplate100`: `98.5 us`
+- 62s 8-worker `--opt speed` stress: `9,611,968` ops (`155,004 ops/sec`), `3,426,048/3,426,048` faults recovered, `68.84 MiB` peak RSS, `0` leaks.
+
+## Known Limitations
+
+- No implicit lazy-loading relation graphs (use `PreloadHasMany` / `PreloadBelongsTo` or `sqlc` templates).
+- `GenerateOrmFromSnapshot` requires `BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS`; `FromRow` codegen currently supports `I64`, `I32`, `String`, `Bool`, `F64`, and `List[U8]`.
+- 24h `x86_64-linux` soak against live DB servers has not been run yet.
